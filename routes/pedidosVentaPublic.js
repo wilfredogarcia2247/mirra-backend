@@ -19,6 +19,7 @@ const {
 const { normalizeOrderFulfillment } = require('../services/orderFulfillment');
 const { ensureSucursalesTable, sql: branchSql } = require('../services/sucursales');
 const { asegurarColumnaSet, limpiarSetEtiqueta } = require('../services/setEtiqueta');
+const { nombresParaCliente } = require('../services/nombrePerfumeCliente');
 const {
   obtenerConfigDescuentoMayor,
   calcularDescuentoMayor,
@@ -190,6 +191,32 @@ router.post('/', async (req, res) => {
       cuponAplicado = resultadoCupon.cupon;
     }
 
+    // No se aceptan perfumes ocultos de la tienda ni tamaños desactivados, aunque sigan en el
+    // carrito guardado del cliente (el panel usa otra ruta y no pasa por aquí).
+    const idsPedidos = [...new Set(productos.map((p) => Number(p.producto_id)))];
+    const idsFormPedidas = [...new Set(productos.map((p) => Number(p.formula_id)).filter((n) => Number.isInteger(n) && n > 0))];
+    const filasProd = await sql`SELECT id, nombre, COALESCE(visible_en_catalogo, TRUE) AS visible FROM productos WHERE id = ANY(${idsPedidos})`;
+    const filasForm = idsFormPedidas.length
+      ? await sql`SELECT id, nombre, producto_terminado_id, COALESCE(activo, FALSE) AS activo FROM formulas WHERE id = ANY(${idsFormPedidas})`
+      : [];
+    const prodPorId = new Map((filasProd || []).map((r) => [Number(r.id), r]));
+    const formPorId = new Map((filasForm || []).map((r) => [Number(r.id), r]));
+    const noDisponibles = productos.filter((p) => {
+      const prod = prodPorId.get(Number(p.producto_id));
+      if (!prod || !prod.visible) return true;
+      const fid = Number(p.formula_id);
+      if (!(Number.isInteger(fid) && fid > 0)) return false;
+      const f = formPorId.get(fid);
+      return !f || !f.activo || Number(f.producto_terminado_id) !== Number(p.producto_id);
+    });
+    if (noDisponibles.length > 0) {
+      const nombres = await nombresParaCliente(sql, noDisponibles);
+      return res.status(400).json({
+        error: `Ya no está disponible: ${nombres.join(', ')}. Quítalo del carrito para continuar.`,
+        productos_no_disponibles: [...new Set(noDisponibles.map((p) => Number(p.producto_id)))],
+      });
+    }
+
     // No se aceptan tamaños sin esencia suficiente, aunque estén en el carrito.
     // Cada línea se revisa por su presentación (formula_id); si no trae, por el perfume completo.
     const idsProducto = productos.map((p) => p.producto_id);
@@ -202,10 +229,7 @@ router.post('/', async (req, res) => {
     if (lineasSinEsencia.length > 0) {
       const idsF = [...new Set(lineasSinEsencia.map((p) => Number(p.formula_id)).filter((n) => Number.isInteger(n) && n > 0))];
       const idsP = [...new Set(lineasSinEsencia.map((p) => Number(p.producto_id)))];
-      const nombresF = idsF.length ? await sql`SELECT nombre FROM formulas WHERE id = ANY(${idsF})` : [];
-      const nombresP = await sql`SELECT id, nombre FROM productos WHERE id = ANY(${idsP})`;
-      const sinTamano = lineasSinEsencia.filter((p) => !(Number(p.formula_id) > 0)).map((p) => (nombresP || []).find((n) => Number(n.id) === Number(p.producto_id))?.nombre).filter(Boolean);
-      const lista = [...(nombresF || []).map((n) => n.nombre), ...sinTamano];
+      const lista = await nombresParaCliente(sql, lineasSinEsencia);
       return res.status(400).json({
         error: `Ya no queda esencia para: ${lista.join(', ')}. Quítalo del carrito o elige otro tamaño para continuar.`,
         productos_agotados: idsP,
@@ -218,13 +242,13 @@ router.post('/', async (req, res) => {
     const noAlcanzan = await getEsenciasQueNoAlcanzan(productos);
     if (noAlcanzan.length > 0) {
       const idsF = [...new Set(noAlcanzan.flatMap((x) => x.formulas))];
-      const filas = await sql`
-        SELECT f.id, p.nombre AS producto
-        FROM formulas f JOIN productos p ON p.id = f.producto_terminado_id WHERE f.id = ANY(${idsF})`;
-      // Nombre del perfume de cada esencia que no alcanza
-      const nombres = noAlcanzan.map((x) => (filas || []).find((f) => x.formulas.includes(Number(f.id)))?.producto || x.nombre);
+      // Perfume de cada esencia que no alcanza (sin tamaño: la esencia es la misma para todos)
+      const lineasPerfume = productos.filter((p) => idsF.includes(Number(p.formula_id))).map((p) => ({ producto_id: p.producto_id }));
+      const nombres = lineasPerfume.length
+        ? await nombresParaCliente(sql, lineasPerfume)
+        : [...new Set(noAlcanzan.map((x) => x.nombre).filter(Boolean))];
       return res.status(400).json({
-        error: `No queda esencia suficiente para la cantidad pedida de: ${[...new Set(nombres)].join(', ')}. Baja la cantidad o elige otro tamaño para continuar.`,
+        error: `No queda esencia suficiente para la cantidad pedida de: ${nombres.join(', ')}. Baja la cantidad o elige otro tamaño para continuar.`,
         formulas_sin_esencia_suficiente: idsF,
       });
     }
