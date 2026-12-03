@@ -120,6 +120,16 @@ function puedeTocar(req, g) {
     throw falla(403, 'Solo puedes corregir o borrar lo que anotaste hoy. Pídele al Admin.');
   }
 }
+// La tienda puede anotar gastos de días anteriores (a veces no se suben el mismo día), hasta una semana atrás
+const DIAS_ATRAS_TIENDA = 7;
+function fechaTienda(f) {
+  if (f === undefined || f === null || f === '') return c.hoy();
+  if (!c.esFecha(f)) throw falla(400, 'Fecha inválida');
+  const hoy = c.hoy();
+  if (f > hoy) throw falla(400, 'La fecha no puede ser después de hoy');
+  if (f < c.sumarDias(hoy, -DIAS_ATRAS_TIENDA)) throw falla(400, `Solo puedes anotar gastos de hasta ${DIAS_ATRAS_TIENDA} días atrás. Pídele al Admin.`);
+  return f;
+}
 function categoriaDia(v) {
   const cat = texto(v, 40);
   if (!c.CATEGORIAS_DIA.some((x) => x.id === cat)) throw falla(400, 'Elige qué gasto es (MRW, papelería, agua u otros)');
@@ -131,8 +141,8 @@ router.post('/gastos', manejar(async (req, res) => {
   const clase = String(b.clase || '');
   const permitidas = req.contab.ver ? ['dia', 'compra', 'otro'] : ['dia', 'compra'];
   if (!permitidas.includes(clase)) throw falla(400, 'Tipo de gasto inválido');
-  // La tienda anota siempre con la fecha de hoy
-  const fecha = req.contab.ver && c.esFecha(b.fecha) ? b.fecha : c.hoy();
+  // El Admin elige cualquier fecha; la tienda, de hoy hasta DIAS_ATRAS_TIENDA días atrás (sin fecha = hoy)
+  const fecha = req.contab.ver ? (c.esFecha(b.fecha) ? b.fecha : c.hoy()) : fechaTienda(b.fecha);
   const mes = fecha.slice(0, 7);
   await abierto(mes);
   const categoria = clase === 'dia' ? categoriaDia(b.categoria) : texto(b.categoria, 40);
@@ -159,12 +169,13 @@ router.put('/gastos/:id', manejar(async (req, res) => {
   const monto = b.monto !== undefined ? montoValido(b.monto) : g.monto;
   const tasa = moneda === 'BS' ? (b.monto !== undefined || b.moneda !== undefined || b.tasa !== undefined || b.estado === 'pagado'
     ? await tasaPara(req, moneda) : g.tasa) : null;
-  // Solo el Admin cambia la fecha (dentro del mismo mes) y el estado de los mensuales
+  // La fecha se cambia dentro del mismo mes (la tienda, además, solo hasta DIAS_ATRAS_TIENDA días atrás).
+  // Solo el Admin cambia el estado de los mensuales.
   let fecha = g.fecha;
   if (req.contab.ver && b.fecha === null && g.clase === 'mensual') {
     fecha = null; // al volver a "pendiente"
-  } else if (req.contab.ver && b.fecha !== undefined) {
-    if (!c.esFecha(b.fecha)) throw falla(400, 'Fecha inválida');
+  } else if (b.fecha !== undefined && b.fecha !== g.fecha) {
+    if (req.contab.ver) { if (!c.esFecha(b.fecha)) throw falla(400, 'Fecha inválida'); } else fechaTienda(b.fecha);
     if (b.fecha.slice(0, 7) !== g.mes) throw falla(400, 'La fecha debe ser del mismo mes');
     fecha = b.fecha;
   }
