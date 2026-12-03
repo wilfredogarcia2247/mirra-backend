@@ -1,4 +1,4 @@
-// "Costo por frasco" (Contabilidad, solo Admin): con la tasa de pesos, los precios de Timaran, el envío y la
+// "Costo por frasco" (Contabilidad, solo Admin): con la tasa de pesos, los precios del proveedor, el envío y la
 // receta de cada tamaño calcula el costo de un frasco en USDT (1 USDT = $1) y lo pone en formulas.costo de
 // todas las presentaciones de ese tamaño (el tamaño se lee del nombre: "... Presentación 30 ml").
 // Las ventas ya hechas conservan el costo que guardaron al venderse; las que no tienen costo usan el de la fórmula.
@@ -63,7 +63,7 @@ function normalizar(b) {
     pedido_pesos: numero(b.pedido_pesos, 'Lo que costó el pedido'),
   };
   if ((c.envio_pesos > 0 || c.envio_usd > 0) && !(c.pedido_pesos > 0)) {
-    throw falla('Escribe lo que costó el pedido a Timaran para repartir el envío');
+    throw falla('Escribe lo que costó el pedido al proveedor para repartir el envío');
   }
   const frascos = Array.isArray(b.frascos) ? b.frascos.slice(0, 12) : [];
   if (!frascos.length) throw falla('Agrega al menos un frasco');
