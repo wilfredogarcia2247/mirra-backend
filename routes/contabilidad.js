@@ -369,6 +369,28 @@ router.post('/ingresos', manejar(async (req, res) => {
   res.status(201).json({ id: rows[0].id });
 }));
 
+router.put('/ingresos/:id', manejar(async (req, res) => {
+  soloVer(req);
+  const id = Number(req.params.id);
+  const rows = await sql`SELECT *, TO_CHAR(fecha, 'YYYY-MM-DD') AS fecha_txt FROM contab_ingresos WHERE id = ${id}`;
+  if (!rows.length) throw falla(404, 'Ingreso no encontrado');
+  const a = rows[0];
+  await abierto(a.mes);
+  const b = req.body || {};
+  const fechaTxt = c.esFecha(b.fecha) ? b.fecha : a.fecha_txt;
+  if (fechaTxt.slice(0, 7) !== a.mes) throw falla(400, 'La fecha debe ser del mismo mes');
+  const moneda = b.moneda !== undefined ? monedaValida(b.moneda) : a.moneda;
+  const monto = b.monto !== undefined ? montoValido(b.monto) : Number(a.monto);
+  const tasa = moneda === 'BS' ? await tasaPara(req, moneda) : null;
+  await sql`UPDATE contab_ingresos SET fecha = ${fechaTxt},
+      concepto = ${b.concepto !== undefined ? (texto(b.concepto, 120) || a.concepto) : a.concepto},
+      monto = ${monto}, moneda = ${moneda}, tasa = ${tasa}, monto_usd = ${c.aDolares(monto, moneda, tasa)},
+      cuenta = ${b.cuenta !== undefined ? cuentaValida(b.cuenta) : a.cuenta},
+      nota = ${b.nota !== undefined ? texto(b.nota, 500) : a.nota}
+    WHERE id = ${id}`;
+  res.json({ ok: true });
+}));
+
 router.delete('/ingresos/:id', manejar(async (req, res) => {
   soloVer(req);
   const id = Number(req.params.id);
