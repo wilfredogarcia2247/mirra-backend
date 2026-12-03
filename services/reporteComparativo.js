@@ -206,4 +206,4 @@ async function evolucionMensual(sql, inicio, fin) {
   });
 }
 
-module.exports = { datosPeriodo, evolucionMensual, mesesEntre };
+module.exports = { datosPeriodo, evolucionMensual, mesesEntre, LINEAS_CTE };

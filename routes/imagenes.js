@@ -202,5 +202,28 @@ router.post('/upload', upload.single('image'), async (req, res) => {
   }
 });
 
+/**
+ * Guarda una foto (archivo de multer) en una carpeta aparte, p. ej. 'contabilidad'.
+ * Devuelve la key; la URL se arma al mostrarla con resolveImageUrl.
+ */
+async function subirFoto(file, carpeta) {
+  if (!file) throw Object.assign(new Error('Archivo no recibido'), { status: 400 });
+  if (!String(file.mimetype || '').startsWith('image/')) {
+    throw Object.assign(new Error('Solo se permiten imágenes'), { status: 400 });
+  }
+  await ensureBucket();
+  const ext = extFromMime(file.mimetype);
+  const key = `${carpeta}/${Date.now()}-${Math.random().toString(16).slice(2)}-${sanitize(file.originalname)}.${ext}`;
+  await s3.send(new PutObjectCommand({
+    Bucket: BUCKET,
+    Key: key,
+    Body: file.buffer,
+    ContentType: file.mimetype,
+  }));
+  return key;
+}
+
 module.exports = router;
 module.exports.resolveImageUrl = resolveImageUrl;
+module.exports.subirFoto = subirFoto;
+module.exports.upload = upload;

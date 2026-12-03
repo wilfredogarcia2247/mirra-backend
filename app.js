@@ -160,6 +160,8 @@ app.use('/api/pedidos-venta', authMiddleware, require('./routes/pedidosVenta'));
 app.use('/api/bancos', authMiddleware, require('./routes/bancos'));
 app.use('/api/formas-pago', authMiddleware, require('./routes/formasPago'));
 app.use('/api/pagos', authMiddleware, require('./routes/pagos'));
+// Contabilidad: gastos y resultado del mes (permisos contabilidad / gastos_registrar)
+app.use('/api/contabilidad', authMiddleware, require('./routes/contabilidad'));
 app.use('/api/cupones', authMiddleware, require('./routes/cupones'));
 // Precios calculados por el motor de reglas
 app.use('/api/precios', authMiddleware, require('./routes/precios'));

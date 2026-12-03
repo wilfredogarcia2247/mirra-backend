@@ -40,6 +40,9 @@ const MODULOS = [
     { key: 'tasas_cambio', label: 'Tasas de cambio' },
     { key: 'bancos', label: 'Bancos' },
     { key: 'pagos', label: 'Pagos' },
+    // Contabilidad: "Ver" es la vista completa (Admin); "Registrar gastos" solo anota el día a día (tienda)
+    { key: 'contabilidad', label: 'Contabilidad (ver todo)' },
+    { key: 'gastos_registrar', label: 'Registrar gastos' },
   ] },
   { grupo: 'Marketing', items: [
     { key: 'destacados', label: 'Destacados' },

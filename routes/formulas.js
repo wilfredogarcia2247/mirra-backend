@@ -3,6 +3,8 @@ const router = express.Router();
 const { neon } = require('@neondatabase/serverless');
 const sql = neon(process.env.DATABASE_URL);
 const { mensajeFaltaMateriaPrima } = require('../services/mensajesProduccion');
+const costoFrasco = require('../services/costoFrasco');
+const { mlDe } = require('../services/descuentoMayor');
 
 function validarFormula(body) {
   if (!body.producto_terminado_id || isNaN(Number(body.producto_terminado_id)))
@@ -135,6 +137,73 @@ router.get('/search', async (req, res) => {
   }
 });
 
+// Precio por tamaño (Fórmulas → Actualizar Precios). El tamaño se lee del nombre ("30ml", "30 ml", "30 ML"),
+// así que 30 no toca un 130. Incluye presentaciones desactivadas y de perfumes ocultos.
+async function formulasPorTamano() {
+  const rows = await sql`SELECT id, producto_terminado_id, nombre, precio_venta, activo FROM formulas ORDER BY nombre`;
+  const porMl = new Map();
+  for (const f of rows) {
+    const ml = mlDe(f.nombre);
+    if (ml == null) continue;
+    if (!porMl.has(ml)) porMl.set(ml, []);
+    porMl.get(ml).push(f);
+  }
+  return porMl;
+}
+function leerMl(v) {
+  const ml = Number(String(v ?? '').replace(',', '.'));
+  return Number.isFinite(ml) && ml > 0 ? ml : null;
+}
+
+// GET /api/formulas/por-tamano → [{ ml, presentaciones }]; con ?ml=30 → las presentaciones de ese tamaño
+router.get('/por-tamano', async (req, res) => {
+  try {
+    const porMl = await formulasPorTamano();
+    if (req.query.ml === undefined) {
+      const tamanos = [...porMl.entries()].map(([ml, l]) => ({ ml, presentaciones: l.length })).sort((a, b) => a.ml - b.ml);
+      return res.json({ tamanos });
+    }
+    const ml = leerMl(req.query.ml);
+    if (ml == null) return res.status(400).json({ error: 'Tamaño inválido' });
+    res.json({ ml, data: porMl.get(ml) || [] });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// PATCH /api/formulas/por-tamano/activo  Body: { ml: 100, activo: false }
+// Inactivar un tamaño lo quita de la tienda en todos los perfumes.
+router.patch('/por-tamano/activo', async (req, res) => {
+  try {
+    const ml = leerMl(req.body?.ml);
+    const activo = req.body?.activo;
+    if (ml == null) return res.status(400).json({ error: 'Tamaño inválido' });
+    if (typeof activo !== 'boolean') return res.status(400).json({ error: 'activo requerido y debe ser boolean' });
+    const ids = ((await formulasPorTamano()).get(ml) || []).map((f) => f.id);
+    if (!ids.length) return res.json({ success: true, ml, activo, updated_count: 0 });
+    const updated = await sql`UPDATE formulas SET activo = ${activo} WHERE id = ANY(${ids}::int[]) RETURNING id`;
+    res.json({ success: true, ml, activo, updated_count: updated.length });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// PATCH /api/formulas/por-tamano  Body: { ml: 30, precio_venta: 8 }
+router.patch('/por-tamano', async (req, res) => {
+  try {
+    const ml = leerMl(req.body?.ml);
+    const precio = Number(req.body?.precio_venta);
+    if (ml == null) return res.status(400).json({ error: 'Tamaño inválido' });
+    if (!Number.isFinite(precio) || precio <= 0) return res.status(400).json({ error: 'Escribe un precio mayor que 0' });
+    const ids = ((await formulasPorTamano()).get(ml) || []).map((f) => f.id);
+    if (!ids.length) return res.json({ success: true, ml, precio_venta: precio, updated_count: 0 });
+    const updated = await sql`UPDATE formulas SET precio_venta = ${precio} WHERE id = ANY(${ids}::int[]) RETURNING id`;
+    res.json({ success: true, ml, precio_venta: precio, updated_count: updated.length });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // NUEVOS METODOS PARA ACTUALIZAR PRECIOS
 
 // GET /api/formulas/by-like?q=30ml
@@ -246,7 +315,9 @@ router.post('/', async (req, res) => {
       await sql`ALTER TABLE formulas ADD COLUMN precio_venta NUMERIC;`;
     } catch (e) { }
     const { producto_terminado_id, componentes, nombre } = req.body;
-    const { costo, precio_venta } = req.body;
+    const { precio_venta } = req.body;
+    // Si el tamaño está en Contabilidad → Costo por frasco, manda ese costo (no el que calcula la pantalla)
+    const costo = (await costoFrasco.costoPara(sql, nombre)) ?? req.body.costo;
     // `tamano_id` es legacy y ya no se utiliza: las presentaciones se modelan como filas en `formulas`.
     const formula = await sql`
       INSERT INTO formulas (producto_terminado_id, nombre, costo, precio_venta)
@@ -279,7 +350,9 @@ router.put('/:id', async (req, res) => {
       await sql`ALTER TABLE formulas ADD COLUMN nombre VARCHAR(200);`;
     } catch (e) { }
     const { producto_terminado_id, componentes, nombre } = req.body;
-    const { costo, precio_venta } = req.body;
+    const { precio_venta } = req.body;
+    // Si el tamaño está en Contabilidad → Costo por frasco, manda ese costo (no el que calcula la pantalla)
+    const costo = (await costoFrasco.costoPara(sql, nombre)) ?? req.body.costo;
     const activo = req.body.activo !== undefined ? Boolean(req.body.activo) : undefined;
     await sql`BEGIN`;
     // Verificar que la fórmula exista
