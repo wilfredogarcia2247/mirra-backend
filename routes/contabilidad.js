@@ -1,0 +1,418 @@
+// Panel de contabilidad (/api/contabilidad). Ver services/contabilidad.js.
+// Permisos: 'contabilidad' = ve y edita todo (Admin); 'gastos_registrar' = solo anota el día a día y la
+// mercancía, y corrige o borra lo que anotó ese mismo día (tienda). El rol admin pasa siempre.
+const express = require('express');
+const { neon } = require('@neondatabase/serverless');
+const { tienePermiso } = require('../services/permisos');
+const { resolveImageUrl, subirFoto, upload } = require('./imagenes');
+const c = require('../services/contabilidad');
+
+const sql = neon(process.env.DATABASE_URL);
+const router = express.Router();
+
+const num = (v) => Number(v);
+const texto = (v, max = 300) => {
+  const t = String(v ?? '').trim();
+  return t ? t.slice(0, max) : null;
+};
+function falla(status, mensaje) {
+  return Object.assign(new Error(mensaje), { status });
+}
+function manejar(fn) {
+  return async (req, res, next) => {
+    try {
+      await fn(req, res, next);
+    } catch (error) {
+      const status = Number.isInteger(error.status) ? error.status : 500;
+      if (status === 500) console.error('Error en contabilidad:', error);
+      res.status(status).json({ error: status === 500 ? 'Error en contabilidad' : error.message });
+    }
+  };
+}
+
+// Quién es: ver (Admin) o solo registrar (tienda)
+router.use(manejar(async (req, res, next) => {
+  const ver = await tienePermiso(req.user, 'contabilidad');
+  const registrar = ver || await tienePermiso(req.user, 'gastos_registrar');
+  if (!registrar) throw falla(403, 'No tienes permiso para contabilidad');
+  req.contab = { ver, registrar, usuarioId: Number(req.user?.id) || null };
+  await c.asegurarContabilidad(sql);
+  next();
+}));
+function soloVer(req) {
+  if (!req.contab.ver) throw falla(403, 'Solo el Admin puede hacer esto');
+}
+async function abierto(mes) {
+  if (await c.mesCerrado(sql, mes)) throw falla(409, 'Ese mes está cerrado. Pídele al Admin que lo reabra.');
+}
+function leerMes(v) {
+  const mes = String(v || '').trim() || c.mesActual();
+  if (!c.esMes(mes)) throw falla(400, 'Mes inválido (AAAA-MM)');
+  return mes;
+}
+function cuentaValida(v) {
+  const id = texto(v, 40);
+  if (id && !c.CUENTAS.some((x) => x.id === id)) throw falla(400, 'Cuenta inválida');
+  return id;
+}
+function monedaValida(v) {
+  const m = String(v || 'USD').toUpperCase();
+  if (!c.MONEDAS.includes(m)) throw falla(400, 'Moneda inválida');
+  return m;
+}
+function montoValido(v) {
+  const m = num(v);
+  if (!Number.isFinite(m) || m <= 0) throw falla(400, 'Indica un monto mayor que 0');
+  return Math.round(m * 100) / 100;
+}
+async function tasaPara(req, moneda) {
+  if (moneda !== 'BS') return null;
+  const propia = num(req.body?.tasa);
+  if (req.contab.ver && Number.isFinite(propia) && propia > 0) return propia;
+  const tasa = await c.tasaActiva(sql);
+  if (!(tasa > 0)) throw falla(400, 'No hay tasa activa para pasar los Bs a $');
+  return tasa;
+}
+
+// Agrega la URL de la foto a cada fila que tenga foto_key
+async function conFotos(lista) {
+  return Promise.all((lista || []).map(async (x) => (x && x.foto_key
+    ? { ...x, foto_url: await resolveImageUrl(x.foto_key).catch(() => null) } : x)));
+}
+
+// ---------------------------------------------------------------------------
+// Resumen del mes
+// ---------------------------------------------------------------------------
+router.get('/resumen', manejar(async (req, res) => {
+  const mes = leerMes(req.query.mes);
+  if (req.contab.ver) {
+    const r = await c.resumenMes(sql, mes);
+    const [mensuales, dia, compras, otros, filas] = await Promise.all([
+      conFotos(r.mensuales), conFotos(r.dia), conFotos(r.compras), conFotos(r.otros), conFotos(r.sueldos.filas),
+    ]);
+    return res.json({ ...r, vista: 'admin', mensuales, dia, compras, otros, sueldos: { ...r.sueldos, filas } });
+  }
+  const r = await c.resumenTienda(sql, mes);
+  const [dia, compras] = await Promise.all([conFotos(r.dia), conFotos(r.compras)]);
+  return res.json({ ...r, vista: 'tienda', usuario_id: req.contab.usuarioId, dia, compras });
+}));
+
+// Foto de factura (va al almacenamiento de fotos, carpeta contabilidad/)
+router.post('/fotos', upload.single('foto'), manejar(async (req, res) => {
+  const key = await subirFoto(req.file, 'contabilidad');
+  res.json({ key, url: await resolveImageUrl(key) });
+}));
+
+// ---------------------------------------------------------------------------
+// Gastos
+// ---------------------------------------------------------------------------
+async function leerGasto(id) {
+  const rows = await sql.query(`SELECT ${c.COLUMNAS_GASTO} FROM contab_gastos g
+    LEFT JOIN usuarios u ON u.id = g.creado_por WHERE g.id = $1`, [id]);
+  if (!rows.length) throw falla(404, 'Gasto no encontrado');
+  return c.limpiarGasto(rows[0]);
+}
+// La tienda solo toca lo que anotó ella misma, hoy, y solo día a día o mercancía
+function puedeTocar(req, g) {
+  if (req.contab.ver) return;
+  if (!['dia', 'compra'].includes(g.clase) || g.creado_por !== req.contab.usuarioId || g.creado_dia !== c.hoy()) {
+    throw falla(403, 'Solo puedes corregir o borrar lo que anotaste hoy. Pídele al Admin.');
+  }
+}
+function categoriaDia(v) {
+  const cat = texto(v, 40);
+  if (!c.CATEGORIAS_DIA.some((x) => x.id === cat)) throw falla(400, 'Elige qué gasto es (MRW, papelería, agua u otros)');
+  return cat;
+}
+
+router.post('/gastos', manejar(async (req, res) => {
+  const b = req.body || {};
+  const clase = String(b.clase || '');
+  const permitidas = req.contab.ver ? ['dia', 'compra', 'otro'] : ['dia', 'compra'];
+  if (!permitidas.includes(clase)) throw falla(400, 'Tipo de gasto inválido');
+  // La tienda anota siempre con la fecha de hoy
+  const fecha = req.contab.ver && c.esFecha(b.fecha) ? b.fecha : c.hoy();
+  const mes = fecha.slice(0, 7);
+  await abierto(mes);
+  const categoria = clase === 'dia' ? categoriaDia(b.categoria) : texto(b.categoria, 40);
+  const descripcion = texto(b.descripcion);
+  if (clase !== 'dia' && !descripcion) throw falla(400, 'Escribe qué se compró o pagó');
+  const moneda = monedaValida(b.moneda);
+  const monto = montoValido(b.monto);
+  const tasa = await tasaPara(req, moneda);
+  const rows = await sql`INSERT INTO contab_gastos
+    (mes, fecha, clase, categoria, descripcion, estado, monto, moneda, tasa, monto_usd, cuenta, guia, foto_key, nota, creado_por, actualizado_por)
+    VALUES (${mes}, ${fecha}, ${clase}, ${categoria}, ${descripcion}, 'pagado', ${monto}, ${moneda}, ${tasa},
+      ${c.aDolares(monto, moneda, tasa)}, ${cuentaValida(b.cuenta)}, ${texto(b.guia, 60)}, ${texto(b.foto_key, 400)},
+      ${texto(b.nota, 500)}, ${req.contab.usuarioId}, ${req.contab.usuarioId})
+    RETURNING id`;
+  res.status(201).json(await leerGasto(rows[0].id));
+}));
+
+router.put('/gastos/:id', manejar(async (req, res) => {
+  const g = await leerGasto(Number(req.params.id));
+  puedeTocar(req, g);
+  await abierto(g.mes);
+  const b = req.body || {};
+  const moneda = b.moneda !== undefined ? monedaValida(b.moneda) : g.moneda;
+  const monto = b.monto !== undefined ? montoValido(b.monto) : g.monto;
+  const tasa = moneda === 'BS' ? (b.monto !== undefined || b.moneda !== undefined || b.tasa !== undefined || b.estado === 'pagado'
+    ? await tasaPara(req, moneda) : g.tasa) : null;
+  // Solo el Admin cambia la fecha (dentro del mismo mes) y el estado de los mensuales
+  let fecha = g.fecha;
+  if (req.contab.ver && b.fecha !== undefined) {
+    if (!c.esFecha(b.fecha)) throw falla(400, 'Fecha inválida');
+    if (b.fecha.slice(0, 7) !== g.mes) throw falla(400, 'La fecha debe ser del mismo mes');
+    fecha = b.fecha;
+  }
+  let estado = g.estado;
+  if (g.clase === 'mensual' && b.estado !== undefined) {
+    if (!['pagado', 'pendiente'].includes(b.estado)) throw falla(400, 'Estado inválido');
+    estado = b.estado;
+    if (estado === 'pagado' && !fecha) fecha = c.hoy().slice(0, 7) === g.mes ? c.hoy() : `${g.mes}-01`;
+  }
+  const categoria = g.clase === 'dia' && b.categoria !== undefined ? categoriaDia(b.categoria) : g.categoria;
+  const pick = (campo, max) => (b[campo] !== undefined ? texto(b[campo], max) : g[campo]);
+  await sql`UPDATE contab_gastos SET
+      fecha = ${fecha}, estado = ${estado}, categoria = ${categoria}, descripcion = ${pick('descripcion')},
+      monto = ${monto}, moneda = ${moneda}, tasa = ${tasa}, monto_usd = ${c.aDolares(monto, moneda, tasa)},
+      cuenta = ${b.cuenta !== undefined ? cuentaValida(b.cuenta) : g.cuenta}, guia = ${pick('guia', 60)},
+      foto_key = ${pick('foto_key', 400)}, nota = ${pick('nota', 500)},
+      actualizado_por = ${req.contab.usuarioId}, actualizado_en = NOW()
+    WHERE id = ${g.id}`;
+  // "Usar este monto también en los próximos meses": cambia la lista mensual
+  if (g.clase === 'mensual' && g.mensual_id && b.aplicar_a_lista === true) {
+    await sql`UPDATE contab_gastos_mensuales SET monto = ${monto}, moneda = ${moneda},
+        nombre = COALESCE(${pick('descripcion')}, nombre), cuenta = ${b.cuenta !== undefined ? cuentaValida(b.cuenta) : g.cuenta},
+        actualizado_en = NOW()
+      WHERE id = ${g.mensual_id}`;
+  }
+  res.json(await leerGasto(g.id));
+}));
+
+router.delete('/gastos/:id', manejar(async (req, res) => {
+  const g = await leerGasto(Number(req.params.id));
+  puedeTocar(req, g);
+  await abierto(g.mes);
+  if (g.clase === 'mensual') throw falla(400, 'Los gastos mensuales no se borran: quítalo de la lista o márcalo pendiente');
+  await sql`DELETE FROM contab_gastos WHERE id = ${g.id}`;
+  res.json({ ok: true });
+}));
+
+// ---------------------------------------------------------------------------
+// Lista de gastos mensuales (plantilla que se copia cada mes)
+// ---------------------------------------------------------------------------
+function tipoMensual(v) {
+  const t = String(v || 'fijo');
+  if (!c.TIPOS_MENSUAL.includes(t)) throw falla(400, 'Tipo inválido');
+  return t;
+}
+
+router.get('/mensuales', manejar(async (req, res) => {
+  soloVer(req);
+  const rows = await sql`SELECT * FROM contab_gastos_mensuales WHERE activo = TRUE ORDER BY orden, id`;
+  res.json(rows.map((r) => ({ ...r, monto: Number(r.monto) })));
+}));
+
+router.post('/mensuales', manejar(async (req, res) => {
+  soloVer(req);
+  const b = req.body || {};
+  const nombre = texto(b.nombre, 120);
+  if (!nombre) throw falla(400, 'Escribe el nombre del gasto');
+  const mes = leerMes(b.mes);
+  await abierto(mes);
+  const moneda = monedaValida(b.moneda);
+  const monto = Number.isFinite(num(b.monto)) && num(b.monto) >= 0 ? Math.round(num(b.monto) * 100) / 100 : 0;
+  const orden = await sql`SELECT COALESCE(MAX(orden), 0) + 1 AS n FROM contab_gastos_mensuales`;
+  const rows = await sql`INSERT INTO contab_gastos_mensuales (nombre, tipo, monto, moneda, cuenta, orden, desde_mes)
+    VALUES (${nombre}, ${tipoMensual(b.tipo)}, ${monto}, ${moneda}, ${cuentaValida(b.cuenta)}, ${orden[0].n}, ${mes})
+    RETURNING *`;
+  await c.copiarMensuales(sql, mes);
+  res.status(201).json({ ...rows[0], monto: Number(rows[0].monto) });
+}));
+
+router.put('/mensuales/:id', manejar(async (req, res) => {
+  soloVer(req);
+  const id = Number(req.params.id);
+  const actual = await sql`SELECT * FROM contab_gastos_mensuales WHERE id = ${id}`;
+  if (!actual.length) throw falla(404, 'Gasto mensual no encontrado');
+  const a = actual[0];
+  const b = req.body || {};
+  const rows = await sql`UPDATE contab_gastos_mensuales SET
+      nombre = ${b.nombre !== undefined ? (texto(b.nombre, 120) || a.nombre) : a.nombre},
+      tipo = ${b.tipo !== undefined ? tipoMensual(b.tipo) : a.tipo},
+      monto = ${b.monto !== undefined && Number.isFinite(num(b.monto)) && num(b.monto) >= 0 ? num(b.monto) : a.monto},
+      moneda = ${b.moneda !== undefined ? monedaValida(b.moneda) : a.moneda},
+      cuenta = ${b.cuenta !== undefined ? cuentaValida(b.cuenta) : a.cuenta},
+      orden = ${Number.isInteger(b.orden) ? b.orden : a.orden},
+      actualizado_en = NOW()
+    WHERE id = ${id} RETURNING *`;
+  res.json({ ...rows[0], monto: Number(rows[0].monto) });
+}));
+
+// Quitar de la lista: deja de copiarse y se borra lo que estaba pendiente en meses abiertos desde este mes
+router.delete('/mensuales/:id', manejar(async (req, res) => {
+  soloVer(req);
+  const id = Number(req.params.id);
+  const desde = leerMes(req.query.mes);
+  await sql`UPDATE contab_gastos_mensuales SET activo = FALSE, actualizado_en = NOW() WHERE id = ${id}`;
+  await sql`DELETE FROM contab_gastos g
+    WHERE g.mensual_id = ${id} AND g.estado = 'pendiente' AND g.mes >= ${desde}
+      AND NOT EXISTS (SELECT 1 FROM contab_meses m WHERE m.mes = g.mes AND m.cerrado = TRUE)`;
+  res.json({ ok: true });
+}));
+
+// ---------------------------------------------------------------------------
+// Empleados y sueldos semanales
+// ---------------------------------------------------------------------------
+router.get('/empleados', manejar(async (req, res) => {
+  soloVer(req);
+  const rows = await sql`SELECT id, nombre, sueldo_semanal, cuenta, activo, TO_CHAR(desde, 'YYYY-MM-DD') AS desde
+    FROM contab_empleados ORDER BY activo DESC, nombre`;
+  res.json(rows.map((r) => ({ ...r, sueldo_semanal: Number(r.sueldo_semanal) })));
+}));
+
+router.post('/empleados', manejar(async (req, res) => {
+  soloVer(req);
+  const b = req.body || {};
+  const nombre = texto(b.nombre, 80);
+  if (!nombre) throw falla(400, 'Escribe el nombre');
+  const desde = c.esFecha(b.desde) ? b.desde : null;
+  const rows = await sql`INSERT INTO contab_empleados (nombre, sueldo_semanal, cuenta, desde)
+    VALUES (${nombre}, ${montoValido(b.sueldo_semanal)}, ${cuentaValida(b.cuenta)}, ${desde}) RETURNING id`;
+  res.status(201).json({ id: rows[0].id });
+}));
+
+router.put('/empleados/:id', manejar(async (req, res) => {
+  soloVer(req);
+  const id = Number(req.params.id);
+  const actual = await sql`SELECT * FROM contab_empleados WHERE id = ${id}`;
+  if (!actual.length) throw falla(404, 'Empleado no encontrado');
+  const a = actual[0];
+  const b = req.body || {};
+  await sql`UPDATE contab_empleados SET
+      nombre = ${b.nombre !== undefined ? (texto(b.nombre, 80) || a.nombre) : a.nombre},
+      sueldo_semanal = ${b.sueldo_semanal !== undefined ? montoValido(b.sueldo_semanal) : a.sueldo_semanal},
+      cuenta = ${b.cuenta !== undefined ? cuentaValida(b.cuenta) : a.cuenta},
+      activo = ${typeof b.activo === 'boolean' ? b.activo : a.activo},
+      desde = ${b.desde !== undefined ? (c.esFecha(b.desde) ? b.desde : null) : a.desde}
+    WHERE id = ${id}`;
+  res.json({ ok: true });
+}));
+
+// Pagar (o corregir) el sueldo de una semana
+router.post('/sueldos', manejar(async (req, res) => {
+  soloVer(req);
+  const b = req.body || {};
+  const empleadoId = Number(b.empleado_id);
+  const emp = await sql`SELECT * FROM contab_empleados WHERE id = ${empleadoId}`;
+  if (!emp.length) throw falla(404, 'Empleado no encontrado');
+  if (!c.esFecha(b.semana_inicio)) throw falla(400, 'Indica la semana');
+  const lunes = c.lunesDe(b.semana_inicio);
+  const mes = b.mes ? leerMes(b.mes) : c.mesDeSemana(lunes);
+  await abierto(mes);
+  const anterior = await sql`SELECT mes FROM contab_sueldos WHERE empleado_id = ${empleadoId} AND semana_inicio = ${lunes}`;
+  if (anterior.length && anterior[0].mes !== mes) await abierto(anterior[0].mes);
+  const montoUsd = b.monto_usd !== undefined ? montoValido(b.monto_usd) : Number(emp[0].sueldo_semanal);
+  const cuenta = b.cuenta !== undefined ? cuentaValida(b.cuenta) : emp[0].cuenta;
+  const enBs = c.CUENTAS.find((x) => x.id === cuenta)?.moneda === 'BS';
+  const tasa = enBs ? await tasaPara(req, 'BS') : null;
+  const fechaPago = c.esFecha(b.fecha_pago) ? b.fecha_pago : c.hoy();
+  const rows = await sql`INSERT INTO contab_sueldos
+      (empleado_id, semana_inicio, mes, monto_usd, tasa, monto_bs, cuenta, fecha_pago, foto_key, nota, creado_por)
+    VALUES (${empleadoId}, ${lunes}, ${mes}, ${montoUsd}, ${tasa}, ${tasa ? Math.round(montoUsd * tasa * 100) / 100 : null},
+      ${cuenta}, ${fechaPago}, ${texto(b.foto_key, 400)}, ${texto(b.nota, 500)}, ${req.contab.usuarioId})
+    ON CONFLICT (empleado_id, semana_inicio) DO UPDATE SET
+      mes = EXCLUDED.mes, monto_usd = EXCLUDED.monto_usd, tasa = EXCLUDED.tasa, monto_bs = EXCLUDED.monto_bs,
+      cuenta = EXCLUDED.cuenta, fecha_pago = EXCLUDED.fecha_pago, foto_key = EXCLUDED.foto_key, nota = EXCLUDED.nota
+    RETURNING id`;
+  res.status(201).json({ id: rows[0].id, mes });
+}));
+
+router.delete('/sueldos/:id', manejar(async (req, res) => {
+  soloVer(req);
+  const id = Number(req.params.id);
+  const rows = await sql`SELECT mes FROM contab_sueldos WHERE id = ${id}`;
+  if (!rows.length) throw falla(404, 'Pago no encontrado');
+  await abierto(rows[0].mes);
+  await sql`DELETE FROM contab_sueldos WHERE id = ${id}`;
+  res.json({ ok: true });
+}));
+
+// ---------------------------------------------------------------------------
+// Otros ingresos (aporte de capital, etc.)
+// ---------------------------------------------------------------------------
+router.post('/ingresos', manejar(async (req, res) => {
+  soloVer(req);
+  const b = req.body || {};
+  const fecha = c.esFecha(b.fecha) ? b.fecha : c.hoy();
+  const mes = fecha.slice(0, 7);
+  await abierto(mes);
+  const concepto = texto(b.concepto, 120);
+  if (!concepto) throw falla(400, 'Escribe el concepto');
+  const moneda = monedaValida(b.moneda);
+  const monto = montoValido(b.monto);
+  const tasa = await tasaPara(req, moneda);
+  const rows = await sql`INSERT INTO contab_ingresos (mes, fecha, concepto, monto, moneda, tasa, monto_usd, cuenta, nota, creado_por)
+    VALUES (${mes}, ${fecha}, ${concepto}, ${monto}, ${moneda}, ${tasa}, ${c.aDolares(monto, moneda, tasa)},
+      ${cuentaValida(b.cuenta)}, ${texto(b.nota, 500)}, ${req.contab.usuarioId}) RETURNING id`;
+  res.status(201).json({ id: rows[0].id });
+}));
+
+router.delete('/ingresos/:id', manejar(async (req, res) => {
+  soloVer(req);
+  const id = Number(req.params.id);
+  const rows = await sql`SELECT mes FROM contab_ingresos WHERE id = ${id}`;
+  if (!rows.length) throw falla(404, 'Ingreso no encontrado');
+  await abierto(rows[0].mes);
+  await sql`DELETE FROM contab_ingresos WHERE id = ${id}`;
+  res.json({ ok: true });
+}));
+
+// ---------------------------------------------------------------------------
+// Préstamo y cierre de mes
+// ---------------------------------------------------------------------------
+router.get('/config', manejar(async (req, res) => {
+  soloVer(req);
+  res.json(await c.leerConfig(sql));
+}));
+
+router.put('/config', manejar(async (req, res) => {
+  soloVer(req);
+  const b = req.body || {};
+  const valores = {};
+  for (const clave of ['prestamo_total', 'prestamo_cuota']) {
+    if (b[clave] !== undefined) {
+      const v = num(b[clave]);
+      if (!Number.isFinite(v) || v < 0) throw falla(400, 'Monto inválido');
+      valores[clave] = Math.round(v * 100) / 100;
+    }
+  }
+  if (b.prestamo_nombre !== undefined) valores.prestamo_nombre = texto(b.prestamo_nombre, 80) || 'Préstamo';
+  for (const [clave, valor] of Object.entries(valores)) {
+    await sql`INSERT INTO contab_config (clave, valor) VALUES (${clave}, ${JSON.stringify(valor)}::jsonb)
+      ON CONFLICT (clave) DO UPDATE SET valor = EXCLUDED.valor, actualizado_en = NOW()`;
+  }
+  res.json(await c.leerConfig(sql));
+}));
+
+router.post('/meses/:mes/cerrar', manejar(async (req, res) => {
+  soloVer(req);
+  const mes = leerMes(req.params.mes);
+  if (mes > c.mesActual()) throw falla(400, 'No se puede cerrar un mes que no ha empezado');
+  const r = await c.resumenMes(sql, mes);
+  const foto = { ...r.cifras, indicadores: r.indicadores };
+  await sql`INSERT INTO contab_meses (mes, cerrado, cerrado_en, cerrado_por, resumen)
+    VALUES (${mes}, TRUE, NOW(), ${req.contab.usuarioId}, ${JSON.stringify(foto)}::jsonb)
+    ON CONFLICT (mes) DO UPDATE SET cerrado = TRUE, cerrado_en = NOW(), cerrado_por = EXCLUDED.cerrado_por, resumen = EXCLUDED.resumen`;
+  res.json({ ok: true, mes, cerrado: true });
+}));
+
+router.post('/meses/:mes/reabrir', manejar(async (req, res) => {
+  soloVer(req);
+  const mes = leerMes(req.params.mes);
+  await sql`UPDATE contab_meses SET cerrado = FALSE WHERE mes = ${mes}`;
+  res.json({ ok: true, mes, cerrado: false });
+}));
+
+module.exports = router;
