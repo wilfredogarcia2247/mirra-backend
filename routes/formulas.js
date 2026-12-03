@@ -3,6 +3,7 @@ const router = express.Router();
 const { neon } = require('@neondatabase/serverless');
 const sql = neon(process.env.DATABASE_URL);
 const { mensajeFaltaMateriaPrima } = require('../services/mensajesProduccion');
+const costoFrasco = require('../services/costoFrasco');
 
 function validarFormula(body) {
   if (!body.producto_terminado_id || isNaN(Number(body.producto_terminado_id)))
@@ -246,7 +247,9 @@ router.post('/', async (req, res) => {
       await sql`ALTER TABLE formulas ADD COLUMN precio_venta NUMERIC;`;
     } catch (e) { }
     const { producto_terminado_id, componentes, nombre } = req.body;
-    const { costo, precio_venta } = req.body;
+    const { precio_venta } = req.body;
+    // Si el tamaño está en Contabilidad → Costo por frasco, manda ese costo (no el que calcula la pantalla)
+    const costo = (await costoFrasco.costoPara(sql, nombre)) ?? req.body.costo;
     // `tamano_id` es legacy y ya no se utiliza: las presentaciones se modelan como filas en `formulas`.
     const formula = await sql`
       INSERT INTO formulas (producto_terminado_id, nombre, costo, precio_venta)
@@ -279,7 +282,9 @@ router.put('/:id', async (req, res) => {
       await sql`ALTER TABLE formulas ADD COLUMN nombre VARCHAR(200);`;
     } catch (e) { }
     const { producto_terminado_id, componentes, nombre } = req.body;
-    const { costo, precio_venta } = req.body;
+    const { precio_venta } = req.body;
+    // Si el tamaño está en Contabilidad → Costo por frasco, manda ese costo (no el que calcula la pantalla)
+    const costo = (await costoFrasco.costoPara(sql, nombre)) ?? req.body.costo;
     const activo = req.body.activo !== undefined ? Boolean(req.body.activo) : undefined;
     await sql`BEGIN`;
     // Verificar que la fórmula exista

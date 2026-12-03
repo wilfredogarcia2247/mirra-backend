@@ -6,6 +6,7 @@ const { neon } = require('@neondatabase/serverless');
 const { tienePermiso } = require('../services/permisos');
 const { resolveImageUrl, subirFoto, upload } = require('./imagenes');
 const c = require('../services/contabilidad');
+const costoFrasco = require('../services/costoFrasco');
 
 const sql = neon(process.env.DATABASE_URL);
 const router = express.Router();
@@ -438,6 +439,19 @@ router.put('/config', manejar(async (req, res) => {
       ON CONFLICT (clave) DO UPDATE SET valor = EXCLUDED.valor, actualizado_en = NOW()`;
   }
   res.json(await c.leerConfig(sql));
+}));
+
+// ---------------------------------------------------------------------------
+// Costo por frasco (tasa de pesos, precios de Timaran, receta por tamaño)
+// ---------------------------------------------------------------------------
+router.get('/costos', manejar(async (req, res) => {
+  soloVer(req);
+  res.json(await costoFrasco.vista(sql));
+}));
+
+router.put('/costos', manejar(async (req, res) => {
+  soloVer(req);
+  res.json(await costoFrasco.guardarYAplicar(sql, req.body, req.contab.usuarioId));
 }));
 
 router.post('/meses/:mes/cerrar', manejar(async (req, res) => {
