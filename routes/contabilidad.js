@@ -87,10 +87,10 @@ router.get('/resumen', manejar(async (req, res) => {
   const mes = leerMes(req.query.mes);
   if (req.contab.ver) {
     const r = await c.resumenMes(sql, mes);
-    const [mensuales, dia, compras, otros, filas] = await Promise.all([
-      conFotos(r.mensuales), conFotos(r.dia), conFotos(r.compras), conFotos(r.otros), conFotos(r.sueldos.filas),
+    const [mensuales, dia, compras, otros, filas, borrados] = await Promise.all([
+      conFotos(r.mensuales), conFotos(r.dia), conFotos(r.compras), conFotos(r.otros), conFotos(r.sueldos.filas), conFotos(r.borrados),
     ]);
-    return res.json({ ...r, vista: 'admin', mensuales, dia, compras, otros, sueldos: { ...r.sueldos, filas } });
+    return res.json({ ...r, vista: 'admin', mensuales, dia, compras, otros, sueldos: { ...r.sueldos, filas }, borrados });
   }
   const r = await c.resumenTienda(sql, mes);
   const [dia, compras] = await Promise.all([conFotos(r.dia), conFotos(r.compras)]);
@@ -108,7 +108,7 @@ router.post('/fotos', upload.single('foto'), manejar(async (req, res) => {
 // ---------------------------------------------------------------------------
 async function leerGasto(id) {
   const rows = await sql.query(`SELECT ${c.COLUMNAS_GASTO} FROM contab_gastos g
-    LEFT JOIN usuarios u ON u.id = g.creado_por WHERE g.id = $1`, [id]);
+    LEFT JOIN usuarios u ON u.id = g.creado_por WHERE g.id = $1 AND g.borrado_en IS NULL`, [id]);
   if (!rows.length) throw falla(404, 'Gasto no encontrado');
   return c.limpiarGasto(rows[0]);
 }
@@ -197,8 +197,20 @@ router.delete('/gastos/:id', manejar(async (req, res) => {
   puedeTocar(req, g);
   await abierto(g.mes);
   if (g.clase === 'mensual') throw falla(400, 'Los gastos mensuales no se borran: quítalo de la lista o márcalo pendiente');
-  await sql`DELETE FROM contab_gastos WHERE id = ${g.id}`;
+  // No se elimina: queda guardado (oculto) con quién y cuándo; el Admin lo ve en "Borrados" y lo puede recuperar
+  await sql`UPDATE contab_gastos SET borrado_en = NOW(), borrado_por = ${req.contab.usuarioId} WHERE id = ${g.id}`;
   res.json({ ok: true });
+}));
+
+// Recuperar un gasto borrado (solo Admin, mes abierto)
+router.post('/gastos/:id/recuperar', manejar(async (req, res) => {
+  soloVer(req);
+  const rows = await sql`SELECT id, mes FROM contab_gastos WHERE id = ${Number(req.params.id)} AND borrado_en IS NOT NULL`;
+  if (!rows.length) throw falla(404, 'Gasto borrado no encontrado');
+  await abierto(rows[0].mes);
+  await sql`UPDATE contab_gastos SET borrado_en = NULL, borrado_por = NULL, actualizado_por = ${req.contab.usuarioId},
+    actualizado_en = NOW() WHERE id = ${rows[0].id}`;
+  res.json(await leerGasto(rows[0].id));
 }));
 
 // ---------------------------------------------------------------------------

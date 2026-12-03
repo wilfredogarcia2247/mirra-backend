@@ -134,6 +134,9 @@ function asegurarContabilidad(sql) {
       // grupo = cómo se agrupa en pantalla (Alquiler, Servicios, Impuestos y tasas…); dia_pago = día en que se suele pagar
       await sql`ALTER TABLE contab_gastos_mensuales ADD COLUMN IF NOT EXISTS grupo TEXT`;
       await sql`ALTER TABLE contab_gastos_mensuales ADD COLUMN IF NOT EXISTS dia_pago INTEGER`;
+      // Borrar un gasto no lo elimina: queda guardado (oculto) con quién y cuándo, y el Admin lo puede recuperar
+      await sql`ALTER TABLE contab_gastos ADD COLUMN IF NOT EXISTS borrado_en TIMESTAMPTZ`;
+      await sql`ALTER TABLE contab_gastos ADD COLUMN IF NOT EXISTS borrado_por INTEGER`;
       await sql`CREATE TABLE IF NOT EXISTS contab_gastos (
         id SERIAL PRIMARY KEY,
         mes TEXT NOT NULL,
@@ -350,11 +353,11 @@ async function gastosDelMes(sql, mes, clases) {
   const rows = await sql.query(`
     SELECT ${COLUMNAS_GASTO}, m.orden, m.grupo, m.dia_pago, m.monto AS previsto, m.moneda AS previsto_moneda,
       (SELECT p.monto_usd FROM contab_gastos p
-        WHERE p.mensual_id = g.mensual_id AND p.mes = $3 AND p.estado = 'pagado' LIMIT 1) AS mes_pasado_usd
+        WHERE p.mensual_id = g.mensual_id AND p.mes = $3 AND p.estado = 'pagado' AND p.borrado_en IS NULL LIMIT 1) AS mes_pasado_usd
     FROM contab_gastos g
     LEFT JOIN usuarios u ON u.id = g.creado_por
     LEFT JOIN contab_gastos_mensuales m ON m.id = g.mensual_id
-    WHERE g.mes = $1 AND g.clase = ANY($2)
+    WHERE g.mes = $1 AND g.clase = ANY($2) AND g.borrado_en IS NULL
     ORDER BY g.clase, COALESCE(m.orden, 0), g.fecha DESC NULLS LAST, g.id DESC
   `, [mes, clases, mesAnterior(mes)]);
   return rows.map((r) => ({
@@ -362,6 +365,20 @@ async function gastosDelMes(sql, mes, clases) {
     previsto: r.previsto == null ? null : num(r.previsto),
     mes_pasado_usd: r.mes_pasado_usd == null ? null : num(r.mes_pasado_usd),
   }));
+}
+
+/** Gastos borrados del mes (ocultos), con quién y cuándo se borraron. Solo los ve el Admin. */
+async function borradosDelMes(sql, mes) {
+  const rows = await sql.query(`
+    SELECT ${COLUMNAS_GASTO}, b.nombre AS borrado_por_nombre,
+      TO_CHAR(g.borrado_en AT TIME ZONE '${ZONA}', 'YYYY-MM-DD HH24:MI') AS borrado_cuando
+    FROM contab_gastos g
+    LEFT JOIN usuarios u ON u.id = g.creado_por
+    LEFT JOIN usuarios b ON b.id = g.borrado_por
+    WHERE g.mes = $1 AND g.borrado_en IS NOT NULL
+    ORDER BY g.borrado_en DESC
+  `, [mes]);
+  return rows.map(limpiarGasto);
 }
 
 /** Sueldos del mes: una fila por empleado y semana (pagada o pendiente). */
@@ -422,7 +439,7 @@ async function ingresosDelMes(sql, mes) {
 /** Lo abonado al préstamo hasta el mes incluido. */
 async function abonadoPrestamo(sql, hastaMes) {
   const rows = await sql`SELECT COALESCE(SUM(monto_usd), 0) AS total FROM contab_gastos
-    WHERE clase = 'mensual' AND categoria = 'prestamo' AND estado = 'pagado' AND mes <= ${hastaMes}`;
+    WHERE clase = 'mensual' AND categoria = 'prestamo' AND estado = 'pagado' AND borrado_en IS NULL AND mes <= ${hastaMes}`;
   return dinero(rows[0]?.total);
 }
 
@@ -434,7 +451,7 @@ const suma = (lista, f = (x) => x.monto_usd) => dinero(lista.reduce((s, x) => s 
 async function resumenMes(sql, mes) {
   await asegurarContabilidad(sql);
   await copiarMensuales(sql, mes);
-  const [ventas, regalias, comisiones, gastos, sueldos, ingresos, cfg, mesRow, tasa] = await Promise.all([
+  const [ventas, regalias, comisiones, gastos, sueldos, ingresos, cfg, mesRow, tasa, borrados] = await Promise.all([
     ventasDelMes(sql, mes),
     regaliasDelMes(sql, mes),
     comisionesDelMes(sql, mes),
@@ -444,6 +461,7 @@ async function resumenMes(sql, mes) {
     leerConfig(sql),
     sql`SELECT mes, cerrado, cerrado_en, cerrado_por, resumen FROM contab_meses WHERE mes = ${mes}`,
     tasaActiva(sql),
+    borradosDelMes(sql, mes),
   ]);
   const anterior = await sql`SELECT resumen FROM contab_meses WHERE mes = ${mesAnterior(mes)} AND cerrado = TRUE`;
 
@@ -547,6 +565,7 @@ async function resumenMes(sql, mes) {
     compras,
     otros,
     ingresos,
+    borrados,
   };
 }
 
