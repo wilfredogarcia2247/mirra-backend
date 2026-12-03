@@ -4,6 +4,7 @@ const { neon } = require('@neondatabase/serverless');
 const sql = neon(process.env.DATABASE_URL);
 const { mensajeFaltaMateriaPrima } = require('../services/mensajesProduccion');
 const costoFrasco = require('../services/costoFrasco');
+const { mlDe } = require('../services/descuentoMayor');
 
 function validarFormula(body) {
   if (!body.producto_terminado_id || isNaN(Number(body.producto_terminado_id)))
@@ -131,6 +132,56 @@ router.get('/search', async (req, res) => {
         total_pages: Math.ceil(total / perPage),
       },
     });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Precio por tamaño (Fórmulas → Actualizar Precios). El tamaño se lee del nombre ("30ml", "30 ml", "30 ML"),
+// así que 30 no toca un 130. Incluye presentaciones desactivadas y de perfumes ocultos.
+async function formulasPorTamano() {
+  const rows = await sql`SELECT id, producto_terminado_id, nombre, precio_venta, activo FROM formulas ORDER BY nombre`;
+  const porMl = new Map();
+  for (const f of rows) {
+    const ml = mlDe(f.nombre);
+    if (ml == null) continue;
+    if (!porMl.has(ml)) porMl.set(ml, []);
+    porMl.get(ml).push(f);
+  }
+  return porMl;
+}
+function leerMl(v) {
+  const ml = Number(String(v ?? '').replace(',', '.'));
+  return Number.isFinite(ml) && ml > 0 ? ml : null;
+}
+
+// GET /api/formulas/por-tamano → [{ ml, presentaciones }]; con ?ml=30 → las presentaciones de ese tamaño
+router.get('/por-tamano', async (req, res) => {
+  try {
+    const porMl = await formulasPorTamano();
+    if (req.query.ml === undefined) {
+      const tamanos = [...porMl.entries()].map(([ml, l]) => ({ ml, presentaciones: l.length })).sort((a, b) => a.ml - b.ml);
+      return res.json({ tamanos });
+    }
+    const ml = leerMl(req.query.ml);
+    if (ml == null) return res.status(400).json({ error: 'Tamaño inválido' });
+    res.json({ ml, data: porMl.get(ml) || [] });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// PATCH /api/formulas/por-tamano  Body: { ml: 30, precio_venta: 8 }
+router.patch('/por-tamano', async (req, res) => {
+  try {
+    const ml = leerMl(req.body?.ml);
+    const precio = Number(req.body?.precio_venta);
+    if (ml == null) return res.status(400).json({ error: 'Tamaño inválido' });
+    if (!Number.isFinite(precio) || precio <= 0) return res.status(400).json({ error: 'Escribe un precio mayor que 0' });
+    const ids = ((await formulasPorTamano()).get(ml) || []).map((f) => f.id);
+    if (!ids.length) return res.json({ success: true, ml, precio_venta: precio, updated_count: 0 });
+    const updated = await sql`UPDATE formulas SET precio_venta = ${precio} WHERE id = ANY(${ids}::int[]) RETURNING id`;
+    res.json({ success: true, ml, precio_venta: precio, updated_count: updated.length });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
