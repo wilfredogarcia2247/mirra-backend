@@ -171,6 +171,23 @@ router.get('/por-tamano', async (req, res) => {
   }
 });
 
+// PATCH /api/formulas/por-tamano/activo  Body: { ml: 100, activo: false }
+// Inactivar un tamaño lo quita de la tienda en todos los perfumes.
+router.patch('/por-tamano/activo', async (req, res) => {
+  try {
+    const ml = leerMl(req.body?.ml);
+    const activo = req.body?.activo;
+    if (ml == null) return res.status(400).json({ error: 'Tamaño inválido' });
+    if (typeof activo !== 'boolean') return res.status(400).json({ error: 'activo requerido y debe ser boolean' });
+    const ids = ((await formulasPorTamano()).get(ml) || []).map((f) => f.id);
+    if (!ids.length) return res.json({ success: true, ml, activo, updated_count: 0 });
+    const updated = await sql`UPDATE formulas SET activo = ${activo} WHERE id = ANY(${ids}::int[]) RETURNING id`;
+    res.json({ success: true, ml, activo, updated_count: updated.length });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // PATCH /api/formulas/por-tamano  Body: { ml: 30, precio_venta: 8 }
 router.patch('/por-tamano', async (req, res) => {
   try {
