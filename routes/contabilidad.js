@@ -160,7 +160,9 @@ router.put('/gastos/:id', manejar(async (req, res) => {
     ? await tasaPara(req, moneda) : g.tasa) : null;
   // Solo el Admin cambia la fecha (dentro del mismo mes) y el estado de los mensuales
   let fecha = g.fecha;
-  if (req.contab.ver && b.fecha !== undefined) {
+  if (req.contab.ver && b.fecha === null && g.clase === 'mensual') {
+    fecha = null; // al volver a "pendiente"
+  } else if (req.contab.ver && b.fecha !== undefined) {
     if (!c.esFecha(b.fecha)) throw falla(400, 'Fecha inválida');
     if (b.fecha.slice(0, 7) !== g.mes) throw falla(400, 'La fecha debe ser del mismo mes');
     fecha = b.fecha;
@@ -208,6 +210,11 @@ function tipoMensual(v) {
   return t;
 }
 
+function diaPago(v) {
+  const d = Number(v);
+  return Number.isInteger(d) && d >= 1 && d <= 31 ? d : null;
+}
+
 router.get('/mensuales', manejar(async (req, res) => {
   soloVer(req);
   const rows = await sql`SELECT * FROM contab_gastos_mensuales WHERE activo = TRUE ORDER BY orden, id`;
@@ -224,8 +231,9 @@ router.post('/mensuales', manejar(async (req, res) => {
   const moneda = monedaValida(b.moneda);
   const monto = Number.isFinite(num(b.monto)) && num(b.monto) >= 0 ? Math.round(num(b.monto) * 100) / 100 : 0;
   const orden = await sql`SELECT COALESCE(MAX(orden), 0) + 1 AS n FROM contab_gastos_mensuales`;
-  const rows = await sql`INSERT INTO contab_gastos_mensuales (nombre, tipo, monto, moneda, cuenta, orden, desde_mes)
-    VALUES (${nombre}, ${tipoMensual(b.tipo)}, ${monto}, ${moneda}, ${cuentaValida(b.cuenta)}, ${orden[0].n}, ${mes})
+  const rows = await sql`INSERT INTO contab_gastos_mensuales (nombre, tipo, monto, moneda, cuenta, orden, desde_mes, grupo, dia_pago)
+    VALUES (${nombre}, ${tipoMensual(b.tipo)}, ${monto}, ${moneda}, ${cuentaValida(b.cuenta)}, ${orden[0].n}, ${mes},
+      ${texto(b.grupo, 60)}, ${diaPago(b.dia_pago)})
     RETURNING *`;
   await c.copiarMensuales(sql, mes);
   res.status(201).json({ ...rows[0], monto: Number(rows[0].monto) });
@@ -245,6 +253,8 @@ router.put('/mensuales/:id', manejar(async (req, res) => {
       moneda = ${b.moneda !== undefined ? monedaValida(b.moneda) : a.moneda},
       cuenta = ${b.cuenta !== undefined ? cuentaValida(b.cuenta) : a.cuenta},
       orden = ${Number.isInteger(b.orden) ? b.orden : a.orden},
+      grupo = ${b.grupo !== undefined ? texto(b.grupo, 60) : a.grupo},
+      dia_pago = ${b.dia_pago !== undefined ? diaPago(b.dia_pago) : a.dia_pago},
       actualizado_en = NOW()
     WHERE id = ${id} RETURNING *`;
   res.json({ ...rows[0], monto: Number(rows[0].monto) });

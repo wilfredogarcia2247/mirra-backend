@@ -131,6 +131,9 @@ function asegurarContabilidad(sql) {
         creado_en TIMESTAMPTZ DEFAULT NOW(),
         actualizado_en TIMESTAMPTZ DEFAULT NOW()
       )`;
+      // grupo = cómo se agrupa en pantalla (Alquiler, Servicios, Impuestos y tasas…); dia_pago = día en que se suele pagar
+      await sql`ALTER TABLE contab_gastos_mensuales ADD COLUMN IF NOT EXISTS grupo TEXT`;
+      await sql`ALTER TABLE contab_gastos_mensuales ADD COLUMN IF NOT EXISTS dia_pago INTEGER`;
       await sql`CREATE TABLE IF NOT EXISTS contab_gastos (
         id SERIAL PRIMARY KEY,
         mes TEXT NOT NULL,
@@ -343,15 +346,22 @@ function limpiarGasto(r) {
 }
 
 async function gastosDelMes(sql, mes, clases) {
+  // De los mensuales también: su grupo, día de pago, monto previsto de la lista y lo pagado el mes pasado
   const rows = await sql.query(`
-    SELECT ${COLUMNAS_GASTO}, m.orden
+    SELECT ${COLUMNAS_GASTO}, m.orden, m.grupo, m.dia_pago, m.monto AS previsto, m.moneda AS previsto_moneda,
+      (SELECT p.monto_usd FROM contab_gastos p
+        WHERE p.mensual_id = g.mensual_id AND p.mes = $3 AND p.estado = 'pagado' LIMIT 1) AS mes_pasado_usd
     FROM contab_gastos g
     LEFT JOIN usuarios u ON u.id = g.creado_por
     LEFT JOIN contab_gastos_mensuales m ON m.id = g.mensual_id
     WHERE g.mes = $1 AND g.clase = ANY($2)
     ORDER BY g.clase, COALESCE(m.orden, 0), g.fecha DESC NULLS LAST, g.id DESC
-  `, [mes, clases]);
-  return rows.map(limpiarGasto);
+  `, [mes, clases, mesAnterior(mes)]);
+  return rows.map((r) => ({
+    ...limpiarGasto(r),
+    previsto: r.previsto == null ? null : num(r.previsto),
+    mes_pasado_usd: r.mes_pasado_usd == null ? null : num(r.mes_pasado_usd),
+  }));
 }
 
 /** Sueldos del mes: una fila por empleado y semana (pagada o pendiente). */
