@@ -134,9 +134,6 @@ function asegurarContabilidad(sql) {
       // grupo = cómo se agrupa en pantalla (Alquiler, Servicios, Impuestos y tasas…); dia_pago = día en que se suele pagar
       await sql`ALTER TABLE contab_gastos_mensuales ADD COLUMN IF NOT EXISTS grupo TEXT`;
       await sql`ALTER TABLE contab_gastos_mensuales ADD COLUMN IF NOT EXISTS dia_pago INTEGER`;
-      // Borrar un gasto no lo elimina: queda guardado (oculto) con quién y cuándo, y el Admin lo puede recuperar
-      await sql`ALTER TABLE contab_gastos ADD COLUMN IF NOT EXISTS borrado_en TIMESTAMPTZ`;
-      await sql`ALTER TABLE contab_gastos ADD COLUMN IF NOT EXISTS borrado_por INTEGER`;
       await sql`CREATE TABLE IF NOT EXISTS contab_gastos (
         id SERIAL PRIMARY KEY,
         mes TEXT NOT NULL,
@@ -159,6 +156,10 @@ function asegurarContabilidad(sql) {
         actualizado_por INTEGER,
         actualizado_en TIMESTAMPTZ DEFAULT NOW()
       )`;
+      // Borrar un gasto no lo elimina: queda guardado (oculto) con quién y cuándo, y el Admin lo puede recuperar.
+      // Va después de crear la tabla: en una base nueva (producción) la tabla aún no existe.
+      await sql`ALTER TABLE contab_gastos ADD COLUMN IF NOT EXISTS borrado_en TIMESTAMPTZ`;
+      await sql`ALTER TABLE contab_gastos ADD COLUMN IF NOT EXISTS borrado_por INTEGER`;
       await sql`CREATE UNIQUE INDEX IF NOT EXISTS contab_gastos_mes_mensual_uq
         ON contab_gastos (mes, mensual_id) WHERE mensual_id IS NOT NULL`;
       await sql`CREATE INDEX IF NOT EXISTS contab_gastos_mes_idx ON contab_gastos (mes, clase)`;
