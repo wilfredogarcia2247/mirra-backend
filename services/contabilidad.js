@@ -601,6 +601,7 @@ module.exports = {
   mesActual,
   esMes,
   esFecha,
+  sumarDias,
   lunesDe,
   mesDeSemana,
   semanasDelMes,
