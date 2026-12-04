@@ -119,6 +119,19 @@ async function resolveImageUrl(key) {
   );
 }
 
+/**
+ * Enlace firmado (temporal) aunque haya URL pública: para carpetas privadas
+ * como contabilidad/, que el almacenamiento no deja ver sin firma.
+ */
+async function urlFirmada(key) {
+  if (!key) return null;
+  return getSignedUrl(
+    s3,
+    new GetObjectCommand({ Bucket: BUCKET, Key: key }),
+    { expiresIn: SIGNED_EXPIRES }
+  );
+}
+
 /* =========================
    Route: upload image
 ========================= */
@@ -226,4 +239,5 @@ async function subirFoto(file, carpeta) {
 module.exports = router;
 module.exports.resolveImageUrl = resolveImageUrl;
 module.exports.subirFoto = subirFoto;
+module.exports.urlFirmada = urlFirmada;
 module.exports.upload = upload;
