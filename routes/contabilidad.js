@@ -4,7 +4,7 @@
 const express = require('express');
 const { neon } = require('@neondatabase/serverless');
 const { tienePermiso } = require('../services/permisos');
-const { resolveImageUrl, subirFoto, upload } = require('./imagenes');
+const { urlFirmada, subirFoto, upload } = require('./imagenes');
 const c = require('../services/contabilidad');
 const costoFrasco = require('../services/costoFrasco');
 
@@ -75,10 +75,10 @@ async function tasaPara(req, moneda) {
   return tasa;
 }
 
-// Agrega la URL de la foto a cada fila que tenga foto_key
+// Agrega la URL de la foto a cada fila que tenga foto_key (firmada: la carpeta contabilidad/ es privada)
 async function conFotos(lista) {
   return Promise.all((lista || []).map(async (x) => (x && x.foto_key
-    ? { ...x, foto_url: await resolveImageUrl(x.foto_key).catch(() => null) } : x)));
+    ? { ...x, foto_url: await urlFirmada(x.foto_key).catch(() => null) } : x)));
 }
 
 // ---------------------------------------------------------------------------
@@ -101,7 +101,7 @@ router.get('/resumen', manejar(async (req, res) => {
 // Foto de factura (va al almacenamiento de fotos, carpeta contabilidad/)
 router.post('/fotos', upload.single('foto'), manejar(async (req, res) => {
   const key = await subirFoto(req.file, 'contabilidad');
-  res.json({ key, url: await resolveImageUrl(key) });
+  res.json({ key, url: await urlFirmada(key) });
 }));
 
 // ---------------------------------------------------------------------------
