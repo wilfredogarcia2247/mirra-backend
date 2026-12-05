@@ -13,6 +13,7 @@ const { ensureSucursalesTable } = require('../services/sucursales');
 const { asegurarColumnaSet } = require('../services/setEtiqueta');
 const { historialClienteDePedido, rankingClientes, estadisticasRecompra, clientesPorGrupo, GRUPOS, INACTIVIDADES, ESTADOS_COMPLETADOS } = require('../services/clientesFrecuentes');
 const { datosPeriodo, evolucionMensual } = require('../services/reporteComparativo');
+const { rankingFragancias } = require('../services/rankingFragancias');
 const { requierePermiso } = require('../services/permisos');
 const { PERMISOS_REPORTES_RESUMEN, datosParaReporte } = require('../services/reportesResumen');
 const { nombreProducto, mensajeFaltaMateriaPrima } = require('../services/mensajesProduccion');
@@ -1291,6 +1292,22 @@ router.get('/rentabilidad', requierePermiso('rep_rentabilidad'), async (req, res
     await asegurarEsquemaClientes();
     const d = await datosPeriodo(sql, periodo.fechaInicio, periodo.fechaFin);
     res.json({ resumen: d.resumen, presentaciones: d.presentaciones });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Ranking de fragancias: todas las fragancias con frascos vendidos y esencia gastada (según la receta)
+// en el periodo. Mismas ventas que "Cómo vamos" (completados con pago). ?fecha_inicio&fecha_fin (opcionales)
+router.get('/ranking-fragancias', requierePermiso('rep_productos_favoritos'), async (req, res) => {
+  try {
+    const periodo = leerPeriodo(req);
+    if (!periodo) return res.status(400).json({ error: 'Fecha inválida; use el formato AAAA-MM-DD' });
+    await asegurarEsquemaClientes();
+    const qStart = Date.now();
+    const datos = await rankingFragancias(sql, periodo.fechaInicio, periodo.fechaFin);
+    logQueryTime('pedidosVenta.rankingFragancias', qStart, `fragancias=${datos.fragancias.length}`);
+    res.json(datos);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
