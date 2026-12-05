@@ -201,7 +201,35 @@ async function resolveClienteFromBody(body = {}) {
     };
 }
 
-router.get('/lookup', async (req, res) => {
+// Freno a la búsqueda pública por cédula: máximo 5 búsquedas por minuto desde la misma conexión.
+// Evita que un programa recorra cédulas y saque nombre, teléfono y entrega de los clientes.
+// req.ip ya trae la IP real (server.js usa 'trust proxy'). El contador vive en memoria:
+// si el servidor se reinicia vuelve a cero.
+const MAX_BUSQUEDAS = 5;
+const VENTANA_BUSQUEDAS_MS = 60 * 1000;
+const busquedasPorIp = new Map();
+
+function limiteBusquedas(req, res, next) {
+    const ip = req.ip || (req.socket && req.socket.remoteAddress) || 'desconocida';
+    const ahora = Date.now();
+    const r = busquedasPorIp.get(ip);
+    if (!r || ahora - r.desde > VENTANA_BUSQUEDAS_MS) {
+        busquedasPorIp.set(ip, { cantidad: 1, desde: ahora });
+    } else if (r.cantidad >= MAX_BUSQUEDAS) {
+        const esperar = Math.ceil((VENTANA_BUSQUEDAS_MS - (ahora - r.desde)) / 1000);
+        res.set('Retry-After', String(Math.max(1, esperar)));
+        return res.status(429).json({ error: 'Demasiadas búsquedas. Espera un momento e inténtalo de nuevo.' });
+    } else {
+        r.cantidad += 1;
+    }
+    // Limpieza simple para que el mapa no crezca sin límite
+    if (busquedasPorIp.size > 5000) {
+        for (const [k, v] of busquedasPorIp) if (ahora - v.desde > VENTANA_BUSQUEDAS_MS) busquedasPorIp.delete(k);
+    }
+    return next();
+}
+
+router.get('/lookup', limiteBusquedas, async (req, res) => {
     try {
         const cedula = normalizeCedula(req.query.cedula);
         if (!cedula) return res.status(400).json({ error: 'cedula requerida' });
@@ -218,7 +246,7 @@ router.get('/lookup', async (req, res) => {
     }
 });
 
-router.post('/lookup-or-create', async (req, res) => {
+router.post('/lookup-or-create', limiteBusquedas, async (req, res) => {
     try {
         const body = normalizeClientePayload(req.body);
         const cedula = body.cedula;
