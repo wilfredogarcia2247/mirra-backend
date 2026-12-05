@@ -1390,6 +1390,76 @@ router.get('/:id', async (req, res) => {
 });
 
 // Helper transaccional para completar un pedido: consume reservas, aplica ajustes y marca Completado
+// Producción propia del pedido: órdenes Completadas ligadas al pedido (pedido_venta_id) o a una
+// de sus líneas (orden_produccion_id; en datos viejos muchas no tienen pedido_venta_id).
+// Se cuenta por presentación (fórmula); una orden sin fórmula vale para cualquier tamaño del perfume.
+// Lanza un error NOT_PRODUCED con lo que falta.
+async function exigirProduccionDelPedido(pedidoId, lineas) {
+  const necesarias = new Map(); // formula_id -> { producto_id, cantidad, nombre }
+  for (const linea of lineas || []) {
+    const formulaId = Number(linea.formula_id);
+    if (!Number.isInteger(formulaId) || formulaId <= 0) continue; // líneas viejas sin fórmula: no se producen
+    const actual = necesarias.get(formulaId) || {
+      producto_id: Number(linea.producto_id),
+      cantidad: 0,
+      nombre: linea.formula_nombre || linea.nombre_producto || null,
+    };
+    actual.cantidad += Number(linea.cantidad) || 0;
+    necesarias.set(formulaId, actual);
+  }
+  if (necesarias.size === 0) return;
+
+  const ordenes = await sql`
+    SELECT o.producto_terminado_id, o.formula_id, COALESCE(SUM(o.cantidad), 0) AS hechos
+    FROM ordenes_produccion o
+    WHERE o.estado = 'Completada'
+      AND (
+        o.pedido_venta_id = ${pedidoId}
+        OR o.id IN (
+          SELECT l.orden_produccion_id FROM pedido_venta_productos l
+          WHERE l.pedido_venta_id = ${pedidoId} AND l.orden_produccion_id IS NOT NULL
+        )
+      )
+    GROUP BY o.producto_terminado_id, o.formula_id
+  `;
+  const porFormula = new Map();
+  const sinFormulaPorProducto = new Map();
+  for (const o of ordenes || []) {
+    const hechos = Number(o.hechos) || 0;
+    if (o.formula_id != null) porFormula.set(Number(o.formula_id), (porFormula.get(Number(o.formula_id)) || 0) + hechos);
+    else sinFormulaPorProducto.set(Number(o.producto_terminado_id), (sinFormulaPorProducto.get(Number(o.producto_terminado_id)) || 0) + hechos);
+  }
+
+  const faltan = [];
+  for (const [formulaId, need] of necesarias) {
+    let listos = porFormula.get(formulaId) || 0;
+    if (listos < need.cantidad) {
+      const comodin = sinFormulaPorProducto.get(need.producto_id) || 0;
+      const usar = Math.min(comodin, need.cantidad - listos);
+      listos += usar;
+      sinFormulaPorProducto.set(need.producto_id, comodin - usar);
+    }
+    if (listos < need.cantidad) faltan.push({ ...need, formula_id: formulaId, listos });
+  }
+  if (faltan.length === 0) return;
+
+  const detalle = [];
+  for (const f of faltan) {
+    let nombre = f.nombre;
+    if (!nombre) {
+      try {
+        const n = await sql`SELECT nombre FROM formulas WHERE id = ${f.formula_id}`;
+        nombre = n[0]?.nombre || null;
+      } catch (eNombre) { /* se usa el número */ }
+    }
+    detalle.push(`${nombre || `producto #${f.producto_id}`} (listos ${f.listos} de ${f.cantidad})`);
+  }
+  try { await sql`ROLLBACK`; } catch (e) { /* sin transacción real */ }
+  const e = new Error(`Falta producir para este pedido: ${detalle.join(', ')}`);
+  e.code = 'NOT_PRODUCED';
+  throw e;
+}
+
 async function completarPedidoTransaccional(pedidoId, options) {
   let pagoObj = null;
   let ajustesRaw = null;
@@ -1452,6 +1522,11 @@ async function completarPedidoTransaccional(pedidoId, options) {
     }
     baseTotal = roundCurrency(baseTotal);
 
+    // Cada perfume con fórmula debe estar producido PARA ESTE PEDIDO (cambio B, 2026-12-04).
+    // Antes bastaba con que el perfume se hubiera producido alguna vez para cualquier pedido, y el
+    // pedido se cerraba con frascos "listos" de otros (o los 20 que se cargan a mano) sin descontar esencia.
+    await exigirProduccionDelPedido(pedidoId, lineas);
+
     for (const linea of lineas) {
       let qtyNeeded = Number(linea.cantidad);
       if (isNaN(qtyNeeded) || qtyNeeded <= 0) {
@@ -1459,28 +1534,6 @@ async function completarPedidoTransaccional(pedidoId, options) {
         const e = new Error('Cantidad inválida en líneas del pedido');
         e.code = 'INVALID_QTY';
         throw e;
-      }
-      if (linea.formula_id) {
-        try {
-          const prodRes = await sql`
-            SELECT COALESCE(SUM(cantidad),0) AS produced FROM ordenes_produccion
-            WHERE producto_terminado_id = ${linea.producto_id} AND estado = 'Completada'
-          `;
-          const produced = (prodRes && prodRes[0] && Number(prodRes[0].produced)) || 0;
-          if (produced < qtyNeeded) {
-            await sql`ROLLBACK`;
-            let nombre = `producto #${linea.producto_id}`;
-            try {
-              const n = await sql`SELECT nombre FROM productos WHERE id = ${linea.producto_id}`;
-              if (n[0]?.nombre) nombre = n[0].nombre;
-            } catch (eNombre) { /* se usa el número */ }
-            const e = new Error(`Falta producir ${nombre} (listos ${produced} de ${qtyNeeded})`);
-            e.code = 'NOT_PRODUCED';
-            throw e;
-          }
-        } catch (errCheck) {
-          if (errCheck && errCheck.code === 'NOT_PRODUCED') throw errCheck;
-        }
       }
 
       const invsReserved = await sql`
@@ -2635,9 +2688,11 @@ router.post('/:id/cancelar', async (req, res) => {
     // Antes de marcar como Cancelado, verificar si hay órdenes de producción asociadas
     // y devolver inventario por las órdenes completadas (producto terminado + componentes)
     const ordenIdsRows = await sql`
-      SELECT DISTINCT pv.orden_produccion_id AS orden_id
+      SELECT pv.orden_produccion_id AS orden_id
       FROM pedido_venta_productos pv
       WHERE pv.pedido_venta_id = ${pedidoId} AND pv.orden_produccion_id IS NOT NULL
+      UNION
+      SELECT o.id AS orden_id FROM ordenes_produccion o WHERE o.pedido_venta_id = ${pedidoId}
     `;
     const produccionRevertida = [];
     for (const or of ordenIdsRows) {
@@ -2660,17 +2715,30 @@ router.post('/:id/cancelar', async (req, res) => {
         almacenId = anyA && anyA[0] ? anyA[0].id : null;
       }
 
-      // Devolver producto terminado al inventario
-      if (orden.producto_terminado_id && almacenId) {
-        const invRows = await sql`SELECT * FROM inventario WHERE producto_id = ${orden.producto_terminado_id} AND almacen_id = ${almacenId} FOR UPDATE`;
-        if (invRows && invRows.length > 0) {
-          await sql`UPDATE inventario SET stock_fisico = stock_fisico + ${producedQty} WHERE id = ${invRows[0].id}`;
-        } else {
-          try {
-            await sql`INSERT INTO inventario (producto_id, almacen_id, stock_fisico, stock_comprometido) VALUES (${orden.producto_terminado_id}, ${almacenId}, ${producedQty}, 0)`;
-          } catch (e) { }
+      // Se deshace la producción: la esencia y los componentes vuelven a materia prima (abajo) y el
+      // perfume preparado SALE del stock (al producir había entrado al almacén de venta).
+      // El frasco físico se guarda y se entrega al próximo cliente de esa fragancia, cuando se
+      // produzca de nuevo. Antes aquí se SUMABA otro perfume preparado: quedaban frascos que no
+      // existían y con ellos se completaban pedidos sin descontar esencia (2026-12-04).
+      if (orden.producto_terminado_id) {
+        let porQuitar = producedQty;
+        const invTerminado = await sql`
+          SELECT i.* FROM inventario i
+          JOIN almacenes a ON a.id = i.almacen_id
+          WHERE i.producto_id = ${orden.producto_terminado_id} AND i.stock_fisico > 0
+            AND a.es_materia_prima IS NOT TRUE
+          ORDER BY (LOWER(COALESCE(a.tipo, '')) = 'venta') DESC, i.stock_fisico DESC
+          FOR UPDATE
+        `;
+        for (const inv of invTerminado || []) {
+          if (porQuitar <= 0) break;
+          const quitar = Math.min(Number(inv.stock_fisico) || 0, porQuitar);
+          if (quitar <= 0) continue;
+          await sql`UPDATE inventario SET stock_fisico = stock_fisico - ${quitar} WHERE id = ${inv.id}`;
+          await sql`INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo) VALUES (${orden.producto_terminado_id}, ${inv.almacen_id}, 'salida', ${quitar}, ${'Cancelación pedido ' + pedidoId + ' - retiro producción orden ' + oid})`;
+          porQuitar -= quitar;
         }
-        await sql`INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo) VALUES (${orden.producto_terminado_id}, ${almacenId}, 'entrada', ${producedQty}, ${'Cancelación pedido ' + pedidoId + ' - devolución producción orden ' + oid})`;
+        // Si ya no había stock para quitar (por ejemplo, se usó en otro pedido) no se bloquea la cancelación
       }
 
       // Devolver componentes usados según la fórmula asociada
@@ -2681,8 +2749,13 @@ router.post('/:id/cancelar', async (req, res) => {
           const perUnit = Number(c.cantidad) || 0;
           const totalToReturn = perUnit * producedQty;
           if (totalToReturn <= 0) continue;
-          // Preferir almacén tipo 'interno' para componentes también
-          let compAlmRow = await sql`SELECT id FROM almacenes WHERE tipo = 'interno' LIMIT 1`;
+          // Al almacén de materia prima (el que cuenta la tienda para la esencia); si no hay, el 'interno'
+          let compAlmRow = await sql`
+            SELECT id FROM almacenes
+            WHERE es_materia_prima IS TRUE OR tipo = 'interno'
+            ORDER BY (es_materia_prima IS TRUE) DESC, id
+            LIMIT 1
+          `;
           let compAlmId = compAlmRow && compAlmRow[0] ? compAlmRow[0].id : almacenId;
           if (!compAlmId) continue;
           const invCompRows = await sql`SELECT * FROM inventario WHERE producto_id = ${compId} AND almacen_id = ${compAlmId} FOR UPDATE`;
@@ -2764,6 +2837,7 @@ router.post('/:id/cancelar', async (req, res) => {
 // POST /api/pedidos-venta/:id/reactivar -> un pedido Cancelado vuelve a Pendiente (deshace lo que hizo cancelar)
 //  1. Lo producido que se devolvió al inventario al cancelar (frascos y componentes) se vuelve a sacar,
 //     según los movimientos "Cancelación pedido N - ..." que aún no se hayan retirado. Si ya no alcanza, no se activa.
+//     Desde 2026-12-04 cancelar también QUITA el perfume preparado; al activar se vuelve a poner.
 //  2. El pedido vuelve a Pendiente con sus mismos perfumes, precios, pagos y descuentos.
 //  3. Cupón: se mantiene el descuento que ya tenía y se vuelve a contar el uso (aunque esté vencido o lleno).
 //  4. Sin pagos: toma la tasa activa de hoy, como todo pedido pendiente sin pago.
@@ -2785,7 +2859,9 @@ router.post('/:id/reactivar', async (req, res) => {
     const porRetirar = await sql`
       SELECT m.producto_id, m.almacen_id, p.nombre, a.nombre AS almacen,
              SUM(CASE WHEN m.tipo = 'entrada' AND m.motivo LIKE ${motivoCancel} THEN m.cantidad
+                      WHEN m.tipo = 'salida' AND m.motivo LIKE ${motivoCancel} THEN -m.cantidad
                       WHEN m.tipo = 'salida' AND m.motivo LIKE ${motivoReact} THEN -m.cantidad
+                      WHEN m.tipo = 'entrada' AND m.motivo LIKE ${motivoReact} THEN m.cantidad
                       ELSE 0 END) AS neto,
              COALESCE(MAX(i.stock_fisico), 0) AS stock
       FROM inventario_movimientos m
@@ -2795,9 +2871,11 @@ router.post('/:id/reactivar', async (req, res) => {
       WHERE m.motivo LIKE ${motivoCancel} OR m.motivo LIKE ${motivoReact}
       GROUP BY m.producto_id, m.almacen_id, p.nombre, a.nombre
     `;
-    const retiros = (porRetirar || [])
-      .map((r) => ({ ...r, neto: Number(r.neto) || 0, stock: Number(r.stock) || 0 }))
-      .filter((r) => r.neto > 0);
+    const netos = (porRetirar || []).map((r) => ({ ...r, neto: Number(r.neto) || 0, stock: Number(r.stock) || 0 }));
+    // neto > 0: lo que se devolvió al cancelar (esencia, componentes) y hay que volver a sacar.
+    // neto < 0: el perfume preparado que se quitó al cancelar (desde 2026-12-04) y hay que volver a poner.
+    const retiros = netos.filter((r) => r.neto > 0);
+    const reposiciones = netos.filter((r) => r.neto < 0).map((r) => ({ ...r, cantidad: -r.neto }));
     const faltan = retiros.filter((r) => r.stock < r.neto);
     if (faltan.length > 0) {
       const detalle = faltan
@@ -2830,6 +2908,16 @@ router.post('/:id/reactivar', async (req, res) => {
       }
       await sql`INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo)
         VALUES (${r.producto_id}, ${r.almacen_id}, 'salida', ${r.neto}, ${`Reactivación pedido ${pedidoId} - retiro de lo devuelto al cancelar`})`;
+    }
+    for (const r of reposiciones) {
+      const existe = await sql`SELECT id FROM inventario WHERE producto_id = ${r.producto_id} AND almacen_id = ${r.almacen_id} LIMIT 1`;
+      if (existe && existe.length > 0) {
+        await sql`UPDATE inventario SET stock_fisico = stock_fisico + ${r.cantidad} WHERE id = ${existe[0].id}`;
+      } else {
+        await sql`INSERT INTO inventario (producto_id, almacen_id, stock_fisico, stock_comprometido) VALUES (${r.producto_id}, ${r.almacen_id}, ${r.cantidad}, 0)`;
+      }
+      await sql`INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo)
+        VALUES (${r.producto_id}, ${r.almacen_id}, 'entrada', ${r.cantidad}, ${`Reactivación pedido ${pedidoId} - reposición de lo retirado al cancelar`})`;
     }
 
     // 3. Cupón: volver a contar el uso con el mismo descuento (si al cancelar se soltó)
@@ -3257,7 +3345,7 @@ router.post('/:id/completar-todo-atomico', async (req, res) => {
       });
     } catch (completarErr) {
       // Si falla al completar el pedido, devolver error
-      if (completarErr && completarErr.code === 'INVALID_AJUSTES') {
+      if (completarErr && (completarErr.code === 'INVALID_AJUSTES' || completarErr.code === 'NOT_PRODUCED')) {
         return res.status(400).json({
           error: completarErr.message,
           ordenes_completadas: ordenesCompletadas

@@ -3,6 +3,7 @@ const router = express.Router();
 const { neon } = require('@neondatabase/serverless');
 const sql = neon(process.env.DATABASE_URL);
 const { mensajeFaltaMateriaPrima } = require('../services/mensajesProduccion');
+const { asegurarUsuarioMovimientos, usuarioDe } = require('../services/movimientosInventario');
 const costoFrasco = require('../services/costoFrasco');
 const { mlDe } = require('../services/descuentoMayor');
 
@@ -466,8 +467,10 @@ router.post('/:id/produccion', async (req, res) => {
   if (!almacen_venta_id || isNaN(Number(almacen_venta_id)))
     return res.status(400).json({ error: 'almacen_venta_id requerido e inválido' });
   const qty = Number(cantidad);
+  const usuario = usuarioDe(req);
 
   try {
+    await asegurarUsuarioMovimientos();
     await sql`BEGIN`;
     // Verificar fórmula
     const f = await sql`SELECT * FROM formulas WHERE id = ${formulaId} FOR NO KEY UPDATE`;
@@ -526,13 +529,14 @@ router.post('/:id/produccion', async (req, res) => {
     `;
 
     const materialesMovidos = [];
-    // Consumir materia prima
+    // Consumir materia prima (de los mismos almacenes de materia prima que se revisaron arriba;
+    // antes se revisaba en uno y se descontaba en los de tipo 'interno')
     for (const comp of componentes) {
       let required = Number(comp.cantidad) * qty;
       const mpInventarios = await sql`
         SELECT i.* FROM inventario i
         JOIN almacenes a ON a.id = i.almacen_id
-        WHERE i.producto_id = ${comp.materia_prima_id} AND LOWER(a.tipo) = 'interno'
+        WHERE i.producto_id = ${comp.materia_prima_id} AND a.es_materia_prima = true
         ORDER BY (i.stock_fisico - i.stock_comprometido) DESC
         FOR UPDATE
       `;
@@ -553,6 +557,10 @@ router.post('/:id/produccion', async (req, res) => {
             error: await mensajeFaltaMateriaPrima(sql, { productoTerminadoId: f[0].producto_terminado_id, formulaId: comp.formula_id, materiaPrimaId: comp.materia_prima_id }),
           });
         }
+        await sql`
+          INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo, usuario)
+          VALUES (${comp.materia_prima_id}, ${inv.almacen_id}, 'salida', ${take}, ${'Producción orden ' + orden[0].id + ' (desde Fórmulas)'}, ${usuario})
+        `;
         materialesMovidos.push({
           materia_prima_id: comp.materia_prima_id,
           almacen_id: inv.almacen_id,
@@ -576,6 +584,10 @@ router.post('/:id/produccion', async (req, res) => {
         await sql`INSERT INTO inventario (producto_id, almacen_id, stock_fisico, stock_comprometido) VALUES (${prodId}, ${almacen_venta_id}, ${qty}, 0) RETURNING id, producto_id, almacen_id, stock_fisico, stock_comprometido`;
       destinoInv = created[0];
     }
+    await sql`
+      INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo, usuario)
+      VALUES (${prodId}, ${almacen_venta_id}, 'entrada', ${qty}, ${'Producción orden ' + orden[0].id + ' (desde Fórmulas)'}, ${usuario})
+    `;
 
     await sql`COMMIT`;
     return res.status(201).json({

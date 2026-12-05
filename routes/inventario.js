@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { neon } = require('@neondatabase/serverless');
 const sql = neon(process.env.DATABASE_URL);
+const { asegurarUsuarioMovimientos, usuarioDe } = require('../services/movimientosInventario');
 
 function validarInventario(body) {
   if (!body.producto_id || isNaN(Number(body.producto_id))) return 'ID de producto requerido';
@@ -88,7 +89,8 @@ router.post('/ajustar', async (req, res) => {
     // Registrar en historial de movimientos
     const tipo = cantidad >= 0 ? 'entrada' : 'salida';
     const cantAbs = Math.abs(cantidad);
-    await sql`INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo) VALUES (${producto_id}, ${almacen_id}, ${tipo}, ${cantAbs}, ${motivo})`;
+    await asegurarUsuarioMovimientos();
+    await sql`INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo, usuario) VALUES (${producto_id}, ${almacen_id}, ${tipo}, ${cantAbs}, ${motivo}, ${usuarioDe(req)})`;
 
     return rows && rows.length > 0 ? res.json(result) : res.status(201).json(result);
   } catch (err) {
