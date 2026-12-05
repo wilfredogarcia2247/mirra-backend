@@ -66,8 +66,8 @@ const textoCorto = (value) => {
     return texto ? texto.slice(0, 200) : null;
 };
 
-// Datos de entrega del último pedido del cliente, uno por tipo (tienda y envío nacional),
-// para llenar el checkout. La búsqueda por cédula es pública: solo se devuelven datos de
+// Datos de entrega del ÚLTIMO pedido del cliente (solo ese, sea del tipo que sea), para llenar
+// el checkout cuando elige el mismo tipo. Si el último fue delivery no se devuelve nada. La búsqueda por cédula es pública: solo se devuelven datos de
 // sucursal o de agencia de envío (lugares públicos). La ubicación del delivery (casa del
 // cliente) NUNCA se devuelve.
 async function ultimaEntregaDe(clienteId, cedula) {
@@ -76,14 +76,15 @@ async function ultimaEntregaDe(clienteId, cedula) {
         const digits = normalizeCedula(cedula).replace(/[^0-9]/g, '');
         const porCedula = digits.length >= 5 ? digits : null;
         const rows = await sql`
-        SELECT DISTINCT ON (tipo_entrega) tipo_entrega, datos_entrega
+        SELECT tipo_entrega, datos_entrega
         FROM pedidos_venta
-        WHERE tipo_entrega IN ('tienda', 'envio_nacional')
+        WHERE tipo_entrega IS NOT NULL
           AND (
             cliente_id = ${Number.isFinite(id) ? id : null}
             OR (${porCedula}::text IS NOT NULL AND REGEXP_REPLACE(COALESCE(cedula, ''), '[^0-9]', '', 'g') = ${porCedula})
           )
-        ORDER BY tipo_entrega, id DESC
+        ORDER BY id DESC
+        LIMIT 1
       `;
         const resultado = {};
         for (const row of rows || []) {
