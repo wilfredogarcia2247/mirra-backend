@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const { neon } = require('@neondatabase/serverless');
+const { asegurarUsuarioMovimientos, usuarioDe } = require('../services/movimientosInventario');
 const sql = neon(process.env.DATABASE_URL);
 const {
   normalizeIds,
@@ -319,7 +320,17 @@ router.post('/:id/almacen', async (req, res) => {
   const qty = Number(cantidad);
   if (qty < 0) return res.status(400).json({ error: 'cantidad debe ser >= 0 al crear inventario' });
 
+  // Antes este cambio de stock no quedaba anotado: ahora va al historial de movimientos con quién lo hizo
+  const anotarCargaExistencia = async () => {
+    if (qty <= 0) return;
+    await sql`
+      INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo, referencia, usuario)
+      VALUES (${prodId}, ${Number(almacen_id)}, 'entrada', ${qty}, ${(motivo && String(motivo).trim()) || 'Carga de existencia (Productos)'}, ${referencia ? String(referencia) : null}, ${usuarioDe(req)})
+    `;
+  };
+
   try {
+    await asegurarUsuarioMovimientos();
     await sql`BEGIN`;
     // Verificar producto
     const prod = await sql`SELECT id FROM productos WHERE id = ${prodId} FOR NO KEY UPDATE`;
@@ -346,6 +357,7 @@ router.post('/:id/almacen', async (req, res) => {
         RETURNING id, producto_id, almacen_id, stock_fisico, stock_comprometido
       `;
       inventory = updated[0];
+      await anotarCargaExistencia();
       await sql`COMMIT`;
       return res.json({
         success: true,
@@ -365,6 +377,7 @@ router.post('/:id/almacen', async (req, res) => {
         RETURNING id, producto_id, almacen_id, stock_fisico, stock_comprometido
       `;
       inventory = created[0];
+      await anotarCargaExistencia();
       await sql`COMMIT`;
       return res.status(201).json({
         success: true,

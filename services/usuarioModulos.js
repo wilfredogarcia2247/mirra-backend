@@ -12,7 +12,7 @@ const MODULOS = [
     { key: 'rep_inventario', label: 'Estado de inventario' },
     { key: 'rep_rotacion_inventario', label: 'Rotación de inventario' },
     { key: 'rep_historial_produccion', label: 'Historial de producción' },
-    { key: 'rep_productos_favoritos', label: 'Productos favoritos' },
+    { key: 'rep_productos_favoritos', label: 'Ranking de fragancias' },
     { key: 'rep_compras', label: 'Compras y reposición' },
     { key: 'rep_entregas', label: 'Entregas y ciudades' },
   ] },
@@ -34,6 +34,7 @@ const MODULOS = [
   { grupo: 'Operaciones', items: [
     { key: 'pedidos', label: 'Pedidos' },
     { key: 'almacenes', label: 'Almacenes' },
+    { key: 'movimientos', label: 'Movimientos de inventario' },
     { key: 'produccion', label: 'Producción' },
   ] },
   { grupo: 'Finanzas', items: [

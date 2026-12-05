@@ -2,6 +2,9 @@ const express = require('express');
 const router = express.Router();
 const { neon } = require('@neondatabase/serverless');
 const sql = neon(process.env.DATABASE_URL);
+const { asegurarUsuarioMovimientos, usuarioDe } = require('../services/movimientosInventario');
+const { productosParaHistorial, historialProducto } = require('../services/historialMovimientos');
+const { requierePermiso } = require('../services/permisos');
 
 function validarInventario(body) {
   if (!body.producto_id || isNaN(Number(body.producto_id))) return 'ID de producto requerido';
@@ -88,7 +91,8 @@ router.post('/ajustar', async (req, res) => {
     // Registrar en historial de movimientos
     const tipo = cantidad >= 0 ? 'entrada' : 'salida';
     const cantAbs = Math.abs(cantidad);
-    await sql`INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo) VALUES (${producto_id}, ${almacen_id}, ${tipo}, ${cantAbs}, ${motivo})`;
+    await asegurarUsuarioMovimientos();
+    await sql`INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo, referencia, usuario) VALUES (${producto_id}, ${almacen_id}, ${tipo}, ${cantAbs}, ${motivo}, ${'ajuste manual'}, ${usuarioDe(req)})`;
 
     return rows && rows.length > 0 ? res.json(result) : res.status(201).json(result);
   } catch (err) {
@@ -145,6 +149,35 @@ router.get('/movimientos', async (req, res) => {
       `;
     }
     res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Pantalla Movimientos (2026-12-05), permiso "movimientos" (el Admin siempre entra).
+// Lista para el buscador: esencias, perfumes terminados y lo que tenga movimientos
+router.get('/historial/productos', requierePermiso('movimientos'), async (req, res) => {
+  try {
+    await asegurarUsuarioMovimientos();
+    res.json(await productosParaHistorial(sql));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Historial de un producto: ?desde&hasta (AAAA-MM-DD, opcionales, hora de Venezuela)
+router.get('/historial/:productoId', requierePermiso('movimientos'), async (req, res) => {
+  try {
+    const id = Number(req.params.productoId);
+    if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Producto inválido' });
+    const fecha = (v) => (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v.trim()) ? v.trim() : '');
+    if ((req.query.desde && !fecha(req.query.desde)) || (req.query.hasta && !fecha(req.query.hasta))) {
+      return res.status(400).json({ error: 'Fecha inválida; use el formato AAAA-MM-DD' });
+    }
+    await asegurarUsuarioMovimientos();
+    const datos = await historialProducto(sql, id, fecha(req.query.desde), fecha(req.query.hasta));
+    if (!datos) return res.status(404).json({ error: 'Producto no encontrado' });
+    res.json(datos);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

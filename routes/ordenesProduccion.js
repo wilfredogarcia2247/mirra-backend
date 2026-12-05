@@ -1,4 +1,5 @@
 const express = require('express');
+const { usuarioActual } = require('../services/movimientosInventario');
 const router = express.Router();
 const { neon } = require('@neondatabase/serverless');
 const sql = neon(process.env.DATABASE_URL);
@@ -413,8 +414,8 @@ router.post('/:id/completar', async (req, res) => {
         }
 
         await sql`
-          INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo) 
-          VALUES (${item.materia_prima_id}, ${inv.almacen_id}, 'salida', ${take}, ${'Producción orden ' + ordenId})
+          INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo, usuario) 
+          VALUES (${item.materia_prima_id}, ${inv.almacen_id}, 'salida', ${take}, ${'Producción orden ' + ordenId}, ${usuarioActual()})
         `;
 
         movimientos.push({
@@ -441,8 +442,8 @@ router.post('/:id/completar', async (req, res) => {
         await sql`INSERT INTO inventario (producto_id, almacen_id, stock_fisico, stock_comprometido) VALUES (${prodId}, ${almacen_venta_id}, ${qty}, 0) RETURNING id, producto_id, almacen_id, stock_fisico, stock_comprometido`;
       destinoInv = created[0];
     }
-    await sql`INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo) VALUES (${prodId}, ${almacen_venta_id}, 'entrada', ${qty}, ${'Producción orden ' + ordenId
-      })`;
+    await sql`INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo, usuario) VALUES (${prodId}, ${almacen_venta_id}, 'entrada', ${qty}, ${'Producción orden ' + ordenId
+      }, ${usuarioActual()})`;
 
     await sql`UPDATE ordenes_produccion SET estado = 'Completada' WHERE id = ${ordenId}`;
 
