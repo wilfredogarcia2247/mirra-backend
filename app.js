@@ -138,7 +138,9 @@ app.post('/api/avisos-llegada', avisosLlegadaRoutes.crearAvisoPublico);
 // Rastreo MRW Venezuela (público — clientes sin cuenta pueden rastrear)
 app.use('/api/mrw', require('./routes/mrw'));
 
-app.use('/api', authMiddleware, (req, res, next) => {
+// Recuerda quién hace cada petición del panel: los movimientos de inventario lo guardan (Movimientos)
+const { recordarUsuario } = require('./services/movimientosInventario');
+app.use('/api', authMiddleware, recordarUsuario, (req, res, next) => {
   if (req.user?.rol === 'influencer' && !(req.method === 'GET' && req.path === '/cupones/influencer/dashboard')) {
     return res.status(403).json({ error: 'Tu usuario solo tiene acceso al panel de influencer' });
   }

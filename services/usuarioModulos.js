@@ -34,6 +34,7 @@ const MODULOS = [
   { grupo: 'Operaciones', items: [
     { key: 'pedidos', label: 'Pedidos' },
     { key: 'almacenes', label: 'Almacenes' },
+    { key: 'movimientos', label: 'Movimientos de inventario' },
     { key: 'produccion', label: 'Producción' },
   ] },
   { grupo: 'Finanzas', items: [

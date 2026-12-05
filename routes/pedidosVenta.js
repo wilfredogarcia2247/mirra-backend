@@ -36,6 +36,7 @@ const {
   lineasDelPedido,
   obtenerConfigDescuentoMayor,
 } = require('../services/descuentoMayor');
+const { usuarioActual } = require('../services/movimientosInventario');
 
 const SLOW_QUERY_MS = Number(process.env.SLOW_QUERY_MS || 700);
 const PROFILE_QUERIES = String(process.env.PROFILE_QUERIES || 'true').toLowerCase() !== 'false';
@@ -1579,8 +1580,8 @@ async function completarPedidoTransaccional(pedidoId, options) {
           e.code = 'INVENTORY_CONFLICT';
           throw e;
         }
-        await sql`INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo) VALUES (${linea.producto_id
-          }, ${inv.almacen_id}, 'salida', ${take}, ${'Venta pedido ' + pedidoId})`;
+        await sql`INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo, usuario) VALUES (${linea.producto_id
+          }, ${inv.almacen_id}, 'salida', ${take}, ${'Venta pedido ' + pedidoId}, ${usuarioActual()})`;
         movimientos.push({
           producto_id: linea.producto_id,
           almacen_id: inv.almacen_id,
@@ -1616,8 +1617,8 @@ async function completarPedidoTransaccional(pedidoId, options) {
             e.code = 'INVENTORY_CONFLICT';
             throw e;
           }
-          await sql`INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo) VALUES (${linea.producto_id
-            }, ${inv.almacen_id}, 'salida', ${take}, ${'Venta pedido ' + pedidoId})`;
+          await sql`INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo, usuario) VALUES (${linea.producto_id
+            }, ${inv.almacen_id}, 'salida', ${take}, ${'Venta pedido ' + pedidoId}, ${usuarioActual()})`;
           movimientos.push({
             producto_id: linea.producto_id,
             almacen_id: inv.almacen_id,
@@ -2632,8 +2633,8 @@ router.post('/:id/cancelar', async (req, res) => {
         const take = Math.min(committed, qtyToRelease);
         await sql`UPDATE inventario SET stock_comprometido = stock_comprometido - ${take} WHERE id = ${inv.id}`;
         // Registrar movimiento de inventario para auditoría (tipo 'entrada' indica liberación/retorno a disponible)
-        await sql`INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo) VALUES (${linea.producto_id
-          }, ${inv.almacen_id}, 'entrada', ${take}, ${'Liberación reserva pedido ' + pedidoId})`;
+        await sql`INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo, usuario) VALUES (${linea.producto_id
+          }, ${inv.almacen_id}, 'entrada', ${take}, ${'Liberación reserva pedido ' + pedidoId}, ${usuarioActual()})`;
         liberaciones.push({
           producto_id: linea.producto_id,
           almacen_id: inv.almacen_id,
@@ -2752,7 +2753,7 @@ router.post('/:id/cancelar', async (req, res) => {
           const quitar = Math.min(Number(inv.stock_fisico) || 0, porQuitar);
           if (quitar <= 0) continue;
           await sql`UPDATE inventario SET stock_fisico = stock_fisico - ${quitar} WHERE id = ${inv.id}`;
-          await sql`INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo) VALUES (${orden.producto_terminado_id}, ${inv.almacen_id}, 'salida', ${quitar}, ${'Cancelación pedido ' + pedidoId + ' - retiro producción orden ' + oid})`;
+          await sql`INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo, usuario) VALUES (${orden.producto_terminado_id}, ${inv.almacen_id}, 'salida', ${quitar}, ${'Cancelación pedido ' + pedidoId + ' - retiro producción orden ' + oid}, ${usuarioActual()})`;
           porQuitar -= quitar;
         }
         // Si ya no había stock para quitar (por ejemplo, se usó en otro pedido) no se bloquea la cancelación
@@ -2783,7 +2784,7 @@ router.post('/:id/cancelar', async (req, res) => {
               await sql`INSERT INTO inventario (producto_id, almacen_id, stock_fisico, stock_comprometido) VALUES (${compId}, ${compAlmId}, ${totalToReturn}, 0)`;
             } catch (e) { }
           }
-          await sql`INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo) VALUES (${compId}, ${compAlmId}, 'entrada', ${totalToReturn}, ${'Cancelación pedido ' + pedidoId + ' - devolución componentes orden ' + oid})`;
+          await sql`INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo, usuario) VALUES (${compId}, ${compAlmId}, 'entrada', ${totalToReturn}, ${'Cancelación pedido ' + pedidoId + ' - devolución componentes orden ' + oid}, ${usuarioActual()})`;
         }
       }
 
@@ -2923,8 +2924,8 @@ router.post('/:id/reactivar', async (req, res) => {
         avisos.push(`No se pudo retirar ${r.neto} de ${r.nombre || `producto #${r.producto_id}`}`);
         continue;
       }
-      await sql`INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo)
-        VALUES (${r.producto_id}, ${r.almacen_id}, 'salida', ${r.neto}, ${`Reactivación pedido ${pedidoId} - retiro de lo devuelto al cancelar`})`;
+      await sql`INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo, usuario)
+        VALUES (${r.producto_id}, ${r.almacen_id}, 'salida', ${r.neto}, ${`Reactivación pedido ${pedidoId} - retiro de lo devuelto al cancelar`}, ${usuarioActual()})`;
     }
     for (const r of reposiciones) {
       const existe = await sql`SELECT id FROM inventario WHERE producto_id = ${r.producto_id} AND almacen_id = ${r.almacen_id} LIMIT 1`;
@@ -2933,8 +2934,8 @@ router.post('/:id/reactivar', async (req, res) => {
       } else {
         await sql`INSERT INTO inventario (producto_id, almacen_id, stock_fisico, stock_comprometido) VALUES (${r.producto_id}, ${r.almacen_id}, ${r.cantidad}, 0)`;
       }
-      await sql`INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo)
-        VALUES (${r.producto_id}, ${r.almacen_id}, 'entrada', ${r.cantidad}, ${`Reactivación pedido ${pedidoId} - reposición de lo retirado al cancelar`})`;
+      await sql`INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo, usuario)
+        VALUES (${r.producto_id}, ${r.almacen_id}, 'entrada', ${r.cantidad}, ${`Reactivación pedido ${pedidoId} - reposición de lo retirado al cancelar`}, ${usuarioActual()})`;
     }
 
     // 3. Cupón: volver a contar el uso con el mismo descuento (si al cancelar se soltó)
@@ -3288,8 +3289,8 @@ router.post('/:id/completar-todo-atomico', async (req, res) => {
           // Insertar movimientos de inventario
           for (const update of inventoryUpdates) {
             await sql`
-              INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo)
-              VALUES (${update.materia_prima_id}, ${update.almacen_id}, 'salida', ${update.take}, ${'Producción orden ' + orden.id})
+              INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo, usuario)
+              VALUES (${update.materia_prima_id}, ${update.almacen_id}, 'salida', ${update.take}, ${'Producción orden ' + orden.id}, ${usuarioActual()})
             `;
           }
         }
@@ -3316,8 +3317,8 @@ router.post('/:id/completar-todo-atomico', async (req, res) => {
         }
 
         await sql`
-          INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo) 
-          VALUES (${prodId}, ${almacen_venta_id}, 'entrada', ${qty}, ${'Producción orden ' + orden.id})
+          INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo, usuario) 
+          VALUES (${prodId}, ${almacen_venta_id}, 'entrada', ${qty}, ${'Producción orden ' + orden.id}, ${usuarioActual()})
         `;
 
         // Marcar orden como completada
