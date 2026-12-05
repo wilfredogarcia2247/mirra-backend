@@ -61,6 +61,56 @@ async function findClienteByCedula(cedula) {
     return byDigits && byDigits[0] ? byDigits[0] : null;
 }
 
+const textoCorto = (value) => {
+    const texto = value == null ? '' : String(value).trim();
+    return texto ? texto.slice(0, 200) : null;
+};
+
+// Datos de entrega del último pedido del cliente, uno por tipo (tienda y envío nacional),
+// para llenar el checkout. La búsqueda por cédula es pública: solo se devuelven datos de
+// sucursal o de agencia de envío (lugares públicos). La ubicación del delivery (casa del
+// cliente) NUNCA se devuelve.
+async function ultimaEntregaDe(clienteId, cedula) {
+    try {
+        const id = Number(clienteId);
+        const digits = normalizeCedula(cedula).replace(/[^0-9]/g, '');
+        const porCedula = digits.length >= 5 ? digits : null;
+        const rows = await sql`
+        SELECT DISTINCT ON (tipo_entrega) tipo_entrega, datos_entrega
+        FROM pedidos_venta
+        WHERE tipo_entrega IN ('tienda', 'envio_nacional')
+          AND (
+            cliente_id = ${Number.isFinite(id) ? id : null}
+            OR (${porCedula}::text IS NOT NULL AND REGEXP_REPLACE(COALESCE(cedula, ''), '[^0-9]', '', 'g') = ${porCedula})
+          )
+        ORDER BY tipo_entrega, id DESC
+      `;
+        const resultado = {};
+        for (const row of rows || []) {
+            const d = row.datos_entrega || {};
+            if (row.tipo_entrega === 'tienda') {
+                const sucursalId = Number(d.sucursal_id);
+                if (Number.isFinite(sucursalId) && sucursalId > 0) resultado.tienda = { sucursal_id: sucursalId };
+            } else if (row.tipo_entrega === 'envio_nacional') {
+                const envio = {
+                    estado: textoCorto(d.estado),
+                    ciudad: textoCorto(d.ciudad),
+                    transportista: textoCorto(d.transportista),
+                    transportista_otro: textoCorto(d.transportista_otro),
+                    agencia_codigo: textoCorto(d.agencia_codigo),
+                    agencia_direccion: textoCorto(d.agencia_direccion),
+                };
+                if (envio.estado || envio.agencia_direccion) resultado.envio_nacional = envio;
+            }
+        }
+        return Object.keys(resultado).length ? resultado : null;
+    } catch (error) {
+        // Si falla, la búsqueda por cédula sigue funcionando sin los datos de entrega
+        console.error('No se pudo leer la última entrega del cliente:', error.message);
+        return null;
+    }
+}
+
 async function resolveClienteFromBody(body = {}) {
     const payload = normalizeClientePayload(body);
     const clienteIdFromBody = body.cliente_id != null && body.cliente_id !== ''
@@ -160,7 +210,8 @@ router.get('/lookup', async (req, res) => {
         }
 
         const cliente = await findClienteByCedula(cedula);
-        return res.json({ exists: !!cliente, cliente: cliente || null, cedula, table_missing: false });
+        const ultima_entrega = cliente ? await ultimaEntregaDe(cliente.id, cliente.cedula || cedula) : null;
+        return res.json({ exists: !!cliente, cliente: cliente || null, cedula, table_missing: false, ultima_entrega });
     } catch (error) {
         res.status(500).json({ error: error.message });
     }
