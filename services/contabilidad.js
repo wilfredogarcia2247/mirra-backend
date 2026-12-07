@@ -3,10 +3,15 @@
 //
 // - Ventas y costo de lo vendido salen solos (mismos criterios que "Cómo vamos": completados con pago,
 //   sin regalías ni delivery; costo guardado al vender o, si falta, el de la fórmula).
-// - Regalías (su costo) y comisiones de influencers cuentan como gasto del mes.
+// - La contabilidad sigue el DINERO (lo que entra y sale del banco), no el inventario
+//   (decisión del dueño 2026-12-07): "Te quedó" = ventas cobradas + otros ingresos − gastos pagados.
+// - El costo de lo vendido NO resta (la esencia ya restó al comprar la mercancía): se muestra como dato
+//   (margen por frasco) y se usa para el punto de equilibrio.
+// - Regalías (su costo) y comisiones ganadas por influencers NO restan: son solo datos. Las comisiones
+//   restan cuando se pagan y se anotan como "Otros".
 // - Gastos mensuales: una lista fija (plantilla) que se copia cada mes en "pendiente".
 // - Gastos del día a día (MRW, papelería, agua, otros): los anota la tienda uno por uno.
-// - Mercancía: va al inventario, se muestra aparte y NO resta en el mes.
+// - Mercancía (esencias, frascos, bolsas...): es gasto y resta el mes en que se paga.
 // - Sueldos semanales: la semana va de lunes a domingo y cuenta en el mes que tiene más días de ella
 //   (el mes de su jueves), aunque se pague después.
 // - Todo se lleva en $: Bs se pasa con la tasa BCV activa; USDT = $ 1:1.
@@ -481,18 +486,21 @@ async function resumenMes(sql, mes) {
   const mensualesPendientes = suma(pendiente(sinPrestamo));
   const diaTotal = suma(dia);
   const otrosTotal = suma(otros);
-  const regaliasComisiones = dinero(regalias.costo + comisiones.monto);
-  const gastosMes = dinero(mensualesPagados + sueldosPagados + diaTotal + otrosTotal + regaliasComisiones);
+  const comprasTotal = suma(compras);
+  const ingresosTotal = suma(ingresos);
+  // Todo lo pagado en el mes, mercancía incluida (regalías y comisiones ganadas no: no sacan dinero)
+  const gastosMes = dinero(mensualesPagados + sueldosPagados + diaTotal + otrosTotal + comprasTotal);
   const gananciaBruta = dinero(ventas.ventas - ventas.costo);
-  const teQuedo = dinero(gananciaBruta - gastosMes);
+  const teQuedo = dinero(ventas.ventas + ingresosTotal - gastosMes);
   const prestamoPagado = suma(pagado(prestamo));
   const cuota = num(cfg.prestamo_cuota);
   const cuotaMes = prestamoPagado > 0 ? prestamoPagado : cuota;
   const abonado = await abonadoPrestamo(sql, mes);
 
-  // Indicadores: lo que el mes debe cubrir (pagado + lo que falta por pagar + la cuota del préstamo)
+  // Indicadores: lo que el mes debe cubrir (pagado + lo que falta por pagar + la cuota del préstamo).
+  // Sin la mercancía: esa ya va dentro del costo de cada frasco (margen bruto), si no se contaría dos veces.
   const margenBruto = ventas.ventas > 0 ? gananciaBruta / ventas.ventas : 0;
-  const gastosPrevistos = dinero(gastosMes + mensualesPendientes + sueldosPendientes + cuotaMes);
+  const gastosPrevistos = dinero(gastosMes - comprasTotal + mensualesPendientes + sueldosPendientes + cuotaMes);
   const puntoEquilibrio = margenBruto > 0 ? dinero(gastosPrevistos / margenBruto) : null;
   const precioFrasco = ventas.unidades > 0 ? ventas.ventas / ventas.unidades : 0;
   let superadoEl = null;
@@ -530,15 +538,17 @@ async function resumenMes(sql, mes) {
         sueldos: sueldosPagados,
         dia_a_dia: diaTotal,
         otros: otrosTotal,
-        regalias: regalias.costo,
-        comisiones: comisiones.monto,
+        mercancia: comprasTotal,
       },
+      // Solo datos (no restan): costo de las regalías y comisiones ganadas por influencers en el mes
+      regalias_costo: regalias.costo,
+      comisiones_ganadas: comisiones.monto,
       te_quedo: teQuedo,
       prestamo_pagado: prestamoPagado,
       te_quedo_con_prestamo: dinero(teQuedo - cuotaMes),
       pendiente_por_pagar: dinero(mensualesPendientes + sueldosPendientes),
-      compras_mercancia: suma(compras),
-      ingresos_extra: suma(ingresos),
+      compras_mercancia: comprasTotal,
+      ingresos_extra: ingresosTotal,
       vs_anterior: prev ? { ventas: cambio(ventas.ventas, prev.ventas), te_quedo: cambio(teQuedo, prev.te_quedo) } : null,
     },
     indicadores: {
