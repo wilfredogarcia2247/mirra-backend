@@ -8,7 +8,8 @@
 // - El costo de lo vendido NO resta (la esencia ya restó al comprar la mercancía): se muestra como dato
 //   (margen por frasco) y se usa para el punto de equilibrio.
 // - Regalías (su costo) y comisiones ganadas por influencers NO restan: son solo datos. Las comisiones
-//   restan cuando se pagan y se anotan como "Otros".
+//   restan cuando se pagan: se toman solas de los pagos registrados en Marketing → Cupones
+//   (influencer_comision_pagos, mes de su fecha_pago; decisión del dueño 2026-12-09). No anotarlas en Otros.
 // - Gastos mensuales: una lista fija (plantilla) que se copia cada mes en "pendiente".
 // - Gastos del día a día (MRW, papelería, agua, otros): los anota la tienda uno por uno.
 // - Mercancía (esencias, frascos, bolsas...): es gasto y resta el mes en que se paga.
@@ -337,6 +338,27 @@ async function comisionesDelMes(sql, mes) {
   }
 }
 
+/** Pagos de comisiones a influencers hechos en el mes (Marketing → Cupones). Restan como gasto. */
+async function comisionesPagadasDelMes(sql, mes) {
+  const { inicio, fin } = limitesMes(mes);
+  try {
+    const rows = await sql.query(`
+      SELECT p.id, col.nombre AS colaborador, p.monto, p.referencia,
+        TO_CHAR(p.fecha_pago AT TIME ZONE '${ZONA}', 'YYYY-MM-DD') AS fecha,
+        TO_CHAR(p.fecha_desde, 'YYYY-MM-DD') AS desde, TO_CHAR(p.fecha_hasta, 'YYYY-MM-DD') AS hasta
+      FROM influencer_comision_pagos p
+      LEFT JOIN colaboradores col ON col.id = p.colaborador_id
+      WHERE (p.fecha_pago AT TIME ZONE '${ZONA}')::date BETWEEN $1::date AND $2::date
+      ORDER BY p.fecha_pago DESC, p.id DESC
+    `, [inicio, fin]);
+    const pagos = rows.map((r) => ({ ...r, monto: dinero(r.monto) }));
+    return { total: dinero(pagos.reduce((s, x) => s + x.monto, 0)), pagos };
+  } catch (error) {
+    // Base sin pagos a influencers todavía
+    return { total: 0, pagos: [] };
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Listas del mes
 // ---------------------------------------------------------------------------
@@ -457,10 +479,11 @@ const suma = (lista, f = (x) => x.monto_usd) => dinero(lista.reduce((s, x) => s 
 async function resumenMes(sql, mes) {
   await asegurarContabilidad(sql);
   await copiarMensuales(sql, mes);
-  const [ventas, regalias, comisiones, gastos, sueldos, ingresos, cfg, mesRow, tasa, borrados] = await Promise.all([
+  const [ventas, regalias, comisiones, comisionesPagadas, gastos, sueldos, ingresos, cfg, mesRow, tasa, borrados] = await Promise.all([
     ventasDelMes(sql, mes),
     regaliasDelMes(sql, mes),
     comisionesDelMes(sql, mes),
+    comisionesPagadasDelMes(sql, mes),
     gastosDelMes(sql, mes, CLASES),
     sueldosDelMes(sql, mes),
     ingresosDelMes(sql, mes),
@@ -488,8 +511,11 @@ async function resumenMes(sql, mes) {
   const otrosTotal = suma(otros);
   const comprasTotal = suma(compras);
   const ingresosTotal = suma(ingresos);
-  // Todo lo pagado en el mes, mercancía incluida (regalías y comisiones ganadas no: no sacan dinero)
-  const gastosMes = dinero(mensualesPagados + sueldosPagados + diaTotal + otrosTotal + comprasTotal);
+  const comisionesPagadasTotal = comisionesPagadas.total;
+  // Todo lo pagado en el mes, mercancía y comisiones pagadas incluidas (regalías y comisiones ganadas no: no sacan dinero)
+  const gastosMes = dinero(mensualesPagados + sueldosPagados + diaTotal + otrosTotal + comprasTotal + comisionesPagadasTotal);
+  // ¿Quedó anotado a mano en Otros algún pago de comisión? Se contaría dos veces: se avisa en la pantalla.
+  const otrosComision = otros.filter((g) => /comisi/i.test(`${g.descripcion || ''} ${g.nota || ''}`));
   const gananciaBruta = dinero(ventas.ventas - ventas.costo);
   const teQuedo = dinero(ventas.ventas + ingresosTotal - gastosMes);
   const prestamoPagado = suma(pagado(prestamo));
@@ -539,6 +565,7 @@ async function resumenMes(sql, mes) {
         dia_a_dia: diaTotal,
         otros: otrosTotal,
         mercancia: comprasTotal,
+        comisiones: comisionesPagadasTotal,
       },
       // Solo datos (no restan): costo de las regalías y comisiones ganadas por influencers en el mes
       regalias_costo: regalias.costo,
@@ -570,6 +597,7 @@ async function resumenMes(sql, mes) {
     sin_costo: ventas.sin_costo,
     regalias,
     comisiones,
+    comisiones_pagadas: { ...comisionesPagadas, repetidas_en_otros: otrosComision.map((g) => ({ id: g.id, descripcion: g.descripcion, monto_usd: g.monto_usd })) },
     mensuales,
     sueldos,
     dia,
