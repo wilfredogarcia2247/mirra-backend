@@ -27,6 +27,9 @@ const LOGO = path.join(__dirname, '..', 'assets', 'isotipo.png');
 
 const COLOR = { fondo: '#f7f2ea', tinta: '#2b2622', suave: '#6b6258', oro: '#b08a57', oroOsc: '#8a6a3e', linea: '#e5dccf' };
 
+// "jengibre e incienso": antes de "i"/"hi" (no hie-, hia-...) va "e" (igual que la tienda, unirConY.ts)
+const yOe = (w) => { const x = String(w ?? '').trim().toLowerCase(); return /^h?[ií]/.test(x) && !/^hi[aeouáéóú]/.test(x) ? 'e' : 'y'; };
+
 // "Pera, peonía y almizcle": la primera nota de salida, corazón y fondo (igual que la tienda, fichaTienda.ts)
 function textoHuele(ficha) {
   const n = (ficha && ficha.notas) || {};
@@ -34,7 +37,8 @@ function textoHuele(ficha) {
     .filter(Boolean).map((x) => String(x).toLowerCase().trim()).filter(Boolean);
   const unicos = [...new Set(tres)];
   if (!unicos.length) return null;
-  const t = unicos.length > 1 ? `${unicos.slice(0, -1).join(', ')} y ${unicos[unicos.length - 1]}` : unicos[0];
+  const ult = unicos[unicos.length - 1];
+  const t = unicos.length > 1 ? `${unicos.slice(0, -1).join(', ')} ${yOe(ult)} ${ult}` : unicos[0];
   return t.charAt(0).toUpperCase() + t.slice(1);
 }
 
