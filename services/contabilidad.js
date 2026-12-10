@@ -3,10 +3,16 @@
 //
 // - Ventas y costo de lo vendido salen solos (mismos criterios que "Cómo vamos": completados con pago,
 //   sin regalías ni delivery; costo guardado al vender o, si falta, el de la fórmula).
-// - Regalías (su costo) y comisiones de influencers cuentan como gasto del mes.
+// - La contabilidad sigue el DINERO (lo que entra y sale del banco), no el inventario
+//   (decisión del dueño 2026-12-07): "Te quedó" = ventas cobradas + otros ingresos − gastos pagados.
+// - El costo de lo vendido NO resta (la esencia ya restó al comprar la mercancía): se muestra como dato
+//   (margen por frasco) y se usa para el punto de equilibrio.
+// - Regalías (su costo) y comisiones ganadas por influencers NO restan: son solo datos. Las comisiones
+//   restan cuando se pagan: se toman solas de los pagos registrados en Marketing → Cupones
+//   (influencer_comision_pagos, mes de su fecha_pago; decisión del dueño 2026-12-09). No anotarlas en Otros.
 // - Gastos mensuales: una lista fija (plantilla) que se copia cada mes en "pendiente".
 // - Gastos del día a día (MRW, papelería, agua, otros): los anota la tienda uno por uno.
-// - Mercancía: va al inventario, se muestra aparte y NO resta en el mes.
+// - Mercancía (esencias, frascos, bolsas...): es gasto y resta el mes en que se paga.
 // - Sueldos semanales: la semana va de lunes a domingo y cuenta en el mes que tiene más días de ella
 //   (el mes de su jueves), aunque se pague después.
 // - Todo se lleva en $: Bs se pasa con la tasa BCV activa; USDT = $ 1:1.
@@ -332,6 +338,27 @@ async function comisionesDelMes(sql, mes) {
   }
 }
 
+/** Pagos de comisiones a influencers hechos en el mes (Marketing → Cupones). Restan como gasto. */
+async function comisionesPagadasDelMes(sql, mes) {
+  const { inicio, fin } = limitesMes(mes);
+  try {
+    const rows = await sql.query(`
+      SELECT p.id, col.nombre AS colaborador, p.monto, p.referencia,
+        TO_CHAR(p.fecha_pago AT TIME ZONE '${ZONA}', 'YYYY-MM-DD') AS fecha,
+        TO_CHAR(p.fecha_desde, 'YYYY-MM-DD') AS desde, TO_CHAR(p.fecha_hasta, 'YYYY-MM-DD') AS hasta
+      FROM influencer_comision_pagos p
+      LEFT JOIN colaboradores col ON col.id = p.colaborador_id
+      WHERE (p.fecha_pago AT TIME ZONE '${ZONA}')::date BETWEEN $1::date AND $2::date
+      ORDER BY p.fecha_pago DESC, p.id DESC
+    `, [inicio, fin]);
+    const pagos = rows.map((r) => ({ ...r, monto: dinero(r.monto) }));
+    return { total: dinero(pagos.reduce((s, x) => s + x.monto, 0)), pagos };
+  } catch (error) {
+    // Base sin pagos a influencers todavía
+    return { total: 0, pagos: [] };
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Listas del mes
 // ---------------------------------------------------------------------------
@@ -452,10 +479,11 @@ const suma = (lista, f = (x) => x.monto_usd) => dinero(lista.reduce((s, x) => s 
 async function resumenMes(sql, mes) {
   await asegurarContabilidad(sql);
   await copiarMensuales(sql, mes);
-  const [ventas, regalias, comisiones, gastos, sueldos, ingresos, cfg, mesRow, tasa, borrados] = await Promise.all([
+  const [ventas, regalias, comisiones, comisionesPagadas, gastos, sueldos, ingresos, cfg, mesRow, tasa, borrados] = await Promise.all([
     ventasDelMes(sql, mes),
     regaliasDelMes(sql, mes),
     comisionesDelMes(sql, mes),
+    comisionesPagadasDelMes(sql, mes),
     gastosDelMes(sql, mes, CLASES),
     sueldosDelMes(sql, mes),
     ingresosDelMes(sql, mes),
@@ -481,18 +509,24 @@ async function resumenMes(sql, mes) {
   const mensualesPendientes = suma(pendiente(sinPrestamo));
   const diaTotal = suma(dia);
   const otrosTotal = suma(otros);
-  const regaliasComisiones = dinero(regalias.costo + comisiones.monto);
-  const gastosMes = dinero(mensualesPagados + sueldosPagados + diaTotal + otrosTotal + regaliasComisiones);
+  const comprasTotal = suma(compras);
+  const ingresosTotal = suma(ingresos);
+  const comisionesPagadasTotal = comisionesPagadas.total;
+  // Todo lo pagado en el mes, mercancía y comisiones pagadas incluidas (regalías y comisiones ganadas no: no sacan dinero)
+  const gastosMes = dinero(mensualesPagados + sueldosPagados + diaTotal + otrosTotal + comprasTotal + comisionesPagadasTotal);
+  // ¿Quedó anotado a mano en Otros algún pago de comisión? Se contaría dos veces: se avisa en la pantalla.
+  const otrosComision = otros.filter((g) => /comisi/i.test(`${g.descripcion || ''} ${g.nota || ''}`));
   const gananciaBruta = dinero(ventas.ventas - ventas.costo);
-  const teQuedo = dinero(gananciaBruta - gastosMes);
+  const teQuedo = dinero(ventas.ventas + ingresosTotal - gastosMes);
   const prestamoPagado = suma(pagado(prestamo));
   const cuota = num(cfg.prestamo_cuota);
   const cuotaMes = prestamoPagado > 0 ? prestamoPagado : cuota;
   const abonado = await abonadoPrestamo(sql, mes);
 
-  // Indicadores: lo que el mes debe cubrir (pagado + lo que falta por pagar + la cuota del préstamo)
+  // Indicadores: lo que el mes debe cubrir (pagado + lo que falta por pagar + la cuota del préstamo).
+  // Sin la mercancía: esa ya va dentro del costo de cada frasco (margen bruto), si no se contaría dos veces.
   const margenBruto = ventas.ventas > 0 ? gananciaBruta / ventas.ventas : 0;
-  const gastosPrevistos = dinero(gastosMes + mensualesPendientes + sueldosPendientes + cuotaMes);
+  const gastosPrevistos = dinero(gastosMes - comprasTotal + mensualesPendientes + sueldosPendientes + cuotaMes);
   const puntoEquilibrio = margenBruto > 0 ? dinero(gastosPrevistos / margenBruto) : null;
   const precioFrasco = ventas.unidades > 0 ? ventas.ventas / ventas.unidades : 0;
   let superadoEl = null;
@@ -530,15 +564,18 @@ async function resumenMes(sql, mes) {
         sueldos: sueldosPagados,
         dia_a_dia: diaTotal,
         otros: otrosTotal,
-        regalias: regalias.costo,
-        comisiones: comisiones.monto,
+        mercancia: comprasTotal,
+        comisiones: comisionesPagadasTotal,
       },
+      // Solo datos (no restan): costo de las regalías y comisiones ganadas por influencers en el mes
+      regalias_costo: regalias.costo,
+      comisiones_ganadas: comisiones.monto,
       te_quedo: teQuedo,
       prestamo_pagado: prestamoPagado,
       te_quedo_con_prestamo: dinero(teQuedo - cuotaMes),
       pendiente_por_pagar: dinero(mensualesPendientes + sueldosPendientes),
-      compras_mercancia: suma(compras),
-      ingresos_extra: suma(ingresos),
+      compras_mercancia: comprasTotal,
+      ingresos_extra: ingresosTotal,
       vs_anterior: prev ? { ventas: cambio(ventas.ventas, prev.ventas), te_quedo: cambio(teQuedo, prev.te_quedo) } : null,
     },
     indicadores: {
@@ -560,6 +597,7 @@ async function resumenMes(sql, mes) {
     sin_costo: ventas.sin_costo,
     regalias,
     comisiones,
+    comisiones_pagadas: { ...comisionesPagadas, repetidas_en_otros: otrosComision.map((g) => ({ id: g.id, descripcion: g.descripcion, monto_usd: g.monto_usd })) },
     mensuales,
     sueldos,
     dia,
