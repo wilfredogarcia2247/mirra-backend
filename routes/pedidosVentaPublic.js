@@ -66,6 +66,13 @@ async function notifyOrderCreatedByWhatsapp(pedido) {
   }
 }
 
+// Cantidad de una línea: número entero de 1 en adelante (acepta "2" como texto, no "-1", "0" ni "0,5")
+function cantidadValida(valor) {
+  if (valor == null || valor === '' || typeof valor === 'boolean') return false;
+  const n = Number(valor);
+  return Number.isInteger(n) && n >= 1;
+}
+
 function validarPedido(body) {
   // Para pedidos públicos `cliente_id` es opcional (puede venir null/0).
   if (body.cliente_id != null && body.cliente_id !== '' && isNaN(Number(body.cliente_id)))
@@ -88,17 +95,13 @@ function validarPedido(body) {
     return 'Productos (array `productos` o `lineas`) requeridos';
   for (const p of productosArray) {
     if (!p.producto_id || isNaN(Number(p.producto_id))) return 'ID de producto requerido';
-    if (!p.cantidad || isNaN(Number(p.cantidad))) return 'Cantidad requerida';
+    // Solo cantidades enteras de 1 en adelante: con -1 o 0,5 alguien podía bajar el total del pedido
+    if (!cantidadValida(p.cantidad)) return 'Cantidad inválida';
   }
   // estado es opcional para pedidos públicos (se fuerza a 'Pendiente' en la inserción)
   if (body.estado != null && !['Pendiente', 'Enviado', 'Completado'].includes(body.estado))
     return 'Estado inválido';
-  // Si se provee tasa_cambio_monto debe ser un número positivo
-  if (
-    body.tasa_cambio_monto != null &&
-    (isNaN(Number(body.tasa_cambio_monto)) || Number(body.tasa_cambio_monto) <= 0)
-  )
-    return 'tasa_cambio_monto inválida';
+  // La tasa que manda la tienda ya no se usa (siempre se toma la activa), así que no se revisa
   // El cupón es opcional; si viene debe ser un código no vacío
   if (body.cupon_codigo != null && body.cupon_codigo !== '' && !normalizeCodigo(body.cupon_codigo))
     return 'cupon_codigo inválido';
@@ -152,7 +155,7 @@ router.post('/', async (req, res) => {
     await sql`ALTER TABLE pedidos_venta ADD COLUMN IF NOT EXISTS tipo_entrega TEXT;`;
     await sql`ALTER TABLE pedidos_venta ADD COLUMN IF NOT EXISTS datos_entrega JSONB NOT NULL DEFAULT '{}'::jsonb;`;
     // Note: no legacy tamano columns required here.
-    const { cliente_id, estado, nombre_cliente, telefono, cedula, tasa_cambio_monto } = req.body;
+    const { cliente_id, estado, nombre_cliente, telefono, cedula } = req.body;
     // Compatibilidad: aceptar `productos` o `lineas`
     const productos = Array.isArray(req.body.productos)
       ? req.body.productos
@@ -282,14 +285,12 @@ router.post('/', async (req, res) => {
     // Ejecutar en transacción: crear pedido público y guardar snapshots por línea
     await sql`BEGIN`;
     try {
-      // Tasa del pedido: la que envía la tienda; si no llega, se usa la tasa activa en ese momento
-      // (así el pedido nunca queda sin tasa y el total en Bs se ve desde el inicio).
-      let tasaMontoVal = tasa_cambio_monto != null ? Number(tasa_cambio_monto) : null;
-      if (tasaMontoVal == null) {
-        const activa = await sql`SELECT monto FROM tasas_cambio WHERE activo = TRUE ORDER BY id DESC LIMIT 1`;
-        const montoActivo = activa?.[0]?.monto != null ? Number(activa[0].monto) : null;
-        if (montoActivo != null && Number.isFinite(montoActivo) && montoActivo > 0) tasaMontoVal = montoActivo;
-      }
+      // Tasa del pedido: siempre la tasa activa del sistema. La que manda el teléfono se ignora,
+      // porque alguien podía mandar una tasa inventada y el pedido mostraba menos bolívares.
+      let tasaMontoVal = null;
+      const activa = await sql`SELECT monto FROM tasas_cambio WHERE activo = TRUE ORDER BY id DESC LIMIT 1`;
+      const montoActivo = activa?.[0]?.monto != null ? Number(activa[0].monto) : null;
+      if (montoActivo != null && Number.isFinite(montoActivo) && montoActivo > 0) tasaMontoVal = montoActivo;
 
       // Insertar pedido público (sin validar ni reservar stock)
       const pedido = await sql`
@@ -490,3 +491,5 @@ router.post('/', async (req, res) => {
 });
 
 module.exports = router;
+module.exports.cantidadValida = cantidadValida;
+module.exports.validarPedido = validarPedido;
