@@ -148,42 +148,45 @@ app.use('/api', authMiddleware, recordarUsuario, (req, res, next) => {
 });
 
 // Rutas protegidas
+// cambiosConPermiso: consultar es libre para el personal; crear, editar o borrar pide el permiso
+// de la pantalla (el admin siempre pasa). Ver services/permisos.js.
+const { cambiosConPermiso } = require('./services/permisos');
 // Lista para "Agregar producto" en un pedido del panel: con ocultos y sin agotados (antes de /api/productos)
 app.use('/api/productos/para-pedido', authMiddleware, require('./routes/productosCatalogo').paraPedido);
-app.use('/api/productos', authMiddleware, require('./routes/productos'));
-app.use('/api/almacenes', authMiddleware, require('./routes/almacenes'));
+app.use('/api/productos', authMiddleware, cambiosConPermiso(['productos']), require('./routes/productos'));
+app.use('/api/almacenes', authMiddleware, cambiosConPermiso(['almacenes']), require('./routes/almacenes'));
 app.use('/api/sucursales', authMiddleware, require('./routes/sucursales'));
 // Usuarios (lista) - requiere token
 app.use('/api/users', authMiddleware, require('./routes/users'));
-app.use('/api/formulas', authMiddleware, require('./routes/formulas'));
-app.use('/api/ordenes-produccion', authMiddleware, require('./routes/ordenesProduccion'));
-app.use('/api/inventario', authMiddleware, require('./routes/inventario'));
-app.use('/api/pedidos-venta', authMiddleware, require('./routes/pedidosVenta'));
-app.use('/api/bancos', authMiddleware, require('./routes/bancos'));
-app.use('/api/formas-pago', authMiddleware, require('./routes/formasPago'));
-app.use('/api/pagos', authMiddleware, require('./routes/pagos'));
+app.use('/api/formulas', authMiddleware, cambiosConPermiso(['formulas']), require('./routes/formulas'));
+app.use('/api/ordenes-produccion', authMiddleware, cambiosConPermiso(['pedidos']), require('./routes/ordenesProduccion'));
+app.use('/api/inventario', authMiddleware, cambiosConPermiso(['productos', 'almacenes']), require('./routes/inventario'));
+app.use('/api/pedidos-venta', authMiddleware, cambiosConPermiso(['pedidos'], (req) => (/^\/\d+\/pagos\/?$/.test(req.path) ? ['pagos'] : [])), require('./routes/pedidosVenta'));
+app.use('/api/bancos', authMiddleware, cambiosConPermiso(['bancos']), require('./routes/bancos'));
+app.use('/api/formas-pago', authMiddleware, cambiosConPermiso(['bancos']), require('./routes/formasPago'));
+app.use('/api/pagos', authMiddleware, cambiosConPermiso(['pedidos', 'pagos']), require('./routes/pagos'));
 // Contabilidad: gastos y resultado del mes (permisos contabilidad / gastos_registrar)
 app.use('/api/contabilidad', authMiddleware, require('./routes/contabilidad'));
 app.use('/api/cupones', authMiddleware, require('./routes/cupones'));
 // Precios calculados por el motor de reglas
 app.use('/api/precios', authMiddleware, require('./routes/precios'));
 // Tasas de cambio
-app.use('/api/tasas-cambio', authMiddleware, require('./routes/tasasCambio'));
-app.use('/api/cintillo', authMiddleware, require('./routes/cintilloMensajes'));
+app.use('/api/tasas-cambio', authMiddleware, cambiosConPermiso(['tasas_cambio']), require('./routes/tasasCambio'));
+app.use('/api/cintillo', authMiddleware, cambiosConPermiso(['cintillo']), require('./routes/cintilloMensajes'));
 // Descuento al mayor (reglas editables por el administrador)
-app.use('/api/descuento-mayor', authMiddleware, require('./routes/descuentoMayor'));
+app.use('/api/descuento-mayor', authMiddleware, cambiosConPermiso(['descuento_mayor']), require('./routes/descuentoMayor'));
 // Categorias
-app.use('/api/categorias', authMiddleware, require('./routes/categorias'));
+app.use('/api/categorias', authMiddleware, cambiosConPermiso(['categorias', 'productos']), require('./routes/categorias'));
 // Marcas
-app.use('/api/marcas', authMiddleware, require('./routes/marcas'));
+app.use('/api/marcas', authMiddleware, cambiosConPermiso(['marcas', 'productos']), require('./routes/marcas'));
 // Imágenes
 app.use('/api/images', require('./routes/imagenes'));
-app.use('/api/whatsapp', authMiddleware, whatsappRoutes);
+app.use('/api/whatsapp', authMiddleware, cambiosConPermiso([]), whatsappRoutes);
 // Nota: tamaños removidos — las presentaciones se manejan ahora vía `formulas`.
 
 app.use('/api/dashboard', authMiddleware, require('./routes/dashboard'));
 app.use('/api/alertas', authMiddleware, require('./routes/alertas'));
-app.use('/api/avisos-llegada', authMiddleware, avisosLlegadaRoutes);
+app.use('/api/avisos-llegada', authMiddleware, cambiosConPermiso(['avisos']), avisosLlegadaRoutes);
 
 app.get('/', (req, res) => {
   res.send('API REST Aromas funcionando');
