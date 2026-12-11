@@ -4,6 +4,8 @@ const { neon } = require('@neondatabase/serverless');
 const sql = neon(process.env.DATABASE_URL);
 const costoFrasco = require('../services/costoFrasco');
 const { mlDe } = require('../services/descuentoMayor');
+const crearTamanoMasivo = require('../services/crearTamanoMasivo');
+const { requierePermiso } = require('../services/permisos');
 
 function validarFormula(body) {
   if (!body.producto_terminado_id || isNaN(Number(body.producto_terminado_id)))
@@ -184,6 +186,28 @@ router.patch('/por-tamano/activo', async (req, res) => {
     res.json({ success: true, ml, activo, updated_count: updated.length });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+// Crear tamaño en masa (p. ej. llega el 10 ml): receta de Contabilidad → Costo por frasco, fórmulas inactivas.
+// GET  /api/formulas/por-tamano/crear                 → tamaños de Costo por frasco y cuántos perfumes no los tienen
+// GET  /api/formulas/por-tamano/crear?ml=10           → resumen (no escribe nada)
+// POST /api/formulas/por-tamano/crear  { ml, precio_venta } → crea las que faltan
+router.get('/por-tamano/crear', requierePermiso('formulas'), async (req, res) => {
+  try {
+    if (req.query.ml === undefined) return res.json(await crearTamanoMasivo.tamanosParaCrear(sql));
+    res.json(await crearTamanoMasivo.vistaPrevia(sql, req.query.ml));
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+router.post('/por-tamano/crear', requierePermiso('formulas'), async (req, res) => {
+  try {
+    const r = await crearTamanoMasivo.crear(sql, req.body?.ml, req.body?.precio_venta);
+    console.log(`[formulas] crear tamaño en masa ${r.ml} ml: ${r.creadas} creadas, ${r.saltados.length} saltadas (usuario ${req.user?.id})`);
+    res.json({ success: true, ...r });
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message });
   }
 });
 
