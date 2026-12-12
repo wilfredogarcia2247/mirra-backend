@@ -34,6 +34,25 @@ const corsOptions = {
 app.use(cors(corsOptions));
 app.options('*', cors(corsOptions)); // Habilitar pre-flight para todas las rutas
 
+// Errores del servidor (500 o más): el visitante sin sesión no ve el detalle técnico
+// (p. ej. "column xyz does not exist"); el detalle queda en el registro del servidor.
+// El personal con sesión sigue viendo el detalle (ayuda a saber qué pasó, p. ej. al completar un pedido).
+// Los avisos normales (400, 404, 409...) no cambian.
+const ERROR_GENERICO = 'Ocurrió un error. Intenta de nuevo en un momento.';
+app.use((req, res, next) => {
+  const json = res.json.bind(res);
+  res.json = (datos) => {
+    if (res.statusCode >= 500 && !req.user && datos && typeof datos === 'object' && !Array.isArray(datos)) {
+      console.error(`[error oculto al visitante] ${req.method} ${req.originalUrl}:`, datos.error || datos.message || datos);
+      const limpio = { ...datos, error: ERROR_GENERICO };
+      for (const campo of ['message', 'detalle', 'details', 'detail', 'stack']) delete limpio[campo];
+      return json(limpio);
+    }
+    return json(datos);
+  };
+  next();
+});
+
 // Human-friendly colorized console logger
 app.use((req, res, next) => {
   const start = Date.now();
@@ -107,7 +126,11 @@ function clientesSoloLookupPublico(req, res, next) {
   });
 }
 app.use('/api/clientes', clientesSoloLookupPublico, require('./routes/clientes'));
-app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerDocument));
+// Mapa de rutas (Swagger): solo en local. En producción (NODE_ENV=production en el Dockerfile) no existe,
+// para no darle a nadie la lista de todas las rutas del servidor.
+if (process.env.NODE_ENV !== 'production') {
+  app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerDocument));
+}
 
 // Permitir creación pública de pedidos de venta sin token (POST)
 // Montamos antes de las rutas protegidas para que solo el POST quede público
@@ -148,42 +171,48 @@ app.use('/api', authMiddleware, recordarUsuario, (req, res, next) => {
 });
 
 // Rutas protegidas
+// cambiosConPermiso: consultar es libre para el personal; crear, editar o borrar pide el permiso
+// de la pantalla (el admin siempre pasa). Ver services/permisos.js.
+const { cambiosConPermiso } = require('./services/permisos');
+// ocultarCostos: los costos solo los ve quien tiene "Contabilidad (ver todo)" (Admin); ver services/ocultarCostos.js
+const { ocultarCostos } = require('./services/ocultarCostos');
+const SIN_TOCAR_REPORTES = /^\/(stats|cupones-resumen|cierre-diario|reportes-|reporte-comparativo|rentabilidad|ranking-fragancias|clientes-)/;
 // Lista para "Agregar producto" en un pedido del panel: con ocultos y sin agotados (antes de /api/productos)
-app.use('/api/productos/para-pedido', authMiddleware, require('./routes/productosCatalogo').paraPedido);
-app.use('/api/productos', authMiddleware, require('./routes/productos'));
-app.use('/api/almacenes', authMiddleware, require('./routes/almacenes'));
+app.use('/api/productos/para-pedido', authMiddleware, ocultarCostos(), require('./routes/productosCatalogo').paraPedido);
+app.use('/api/productos', authMiddleware, cambiosConPermiso(['productos']), ocultarCostos(), require('./routes/productos'));
+app.use('/api/almacenes', authMiddleware, cambiosConPermiso(['almacenes']), ocultarCostos(), require('./routes/almacenes'));
 app.use('/api/sucursales', authMiddleware, require('./routes/sucursales'));
 // Usuarios (lista) - requiere token
 app.use('/api/users', authMiddleware, require('./routes/users'));
-app.use('/api/formulas', authMiddleware, require('./routes/formulas'));
-app.use('/api/ordenes-produccion', authMiddleware, require('./routes/ordenesProduccion'));
-app.use('/api/inventario', authMiddleware, require('./routes/inventario'));
-app.use('/api/pedidos-venta', authMiddleware, require('./routes/pedidosVenta'));
-app.use('/api/bancos', authMiddleware, require('./routes/bancos'));
-app.use('/api/formas-pago', authMiddleware, require('./routes/formasPago'));
-app.use('/api/pagos', authMiddleware, require('./routes/pagos'));
+app.use('/api/formulas', authMiddleware, cambiosConPermiso(['formulas']), ocultarCostos(), require('./routes/formulas'));
+app.use('/api/ordenes-produccion', authMiddleware, cambiosConPermiso(['pedidos']), ocultarCostos(), require('./routes/ordenesProduccion'));
+app.use('/api/inventario', authMiddleware, cambiosConPermiso(['productos', 'almacenes']), ocultarCostos(), require('./routes/inventario'));
+app.use('/api/pedidos-venta', authMiddleware, cambiosConPermiso(['pedidos'], (req) => (/^\/\d+\/pagos\/?$/.test(req.path) ? ['pagos'] : [])), ocultarCostos({ excepto: SIN_TOCAR_REPORTES }), require('./routes/pedidosVenta'));
+app.use('/api/bancos', authMiddleware, cambiosConPermiso(['bancos']), require('./routes/bancos'));
+app.use('/api/formas-pago', authMiddleware, cambiosConPermiso(['bancos']), require('./routes/formasPago'));
+app.use('/api/pagos', authMiddleware, cambiosConPermiso(['pedidos', 'pagos']), require('./routes/pagos'));
 // Contabilidad: gastos y resultado del mes (permisos contabilidad / gastos_registrar)
 app.use('/api/contabilidad', authMiddleware, require('./routes/contabilidad'));
 app.use('/api/cupones', authMiddleware, require('./routes/cupones'));
 // Precios calculados por el motor de reglas
 app.use('/api/precios', authMiddleware, require('./routes/precios'));
 // Tasas de cambio
-app.use('/api/tasas-cambio', authMiddleware, require('./routes/tasasCambio'));
-app.use('/api/cintillo', authMiddleware, require('./routes/cintilloMensajes'));
+app.use('/api/tasas-cambio', authMiddleware, cambiosConPermiso(['tasas_cambio']), require('./routes/tasasCambio'));
+app.use('/api/cintillo', authMiddleware, cambiosConPermiso(['cintillo']), require('./routes/cintilloMensajes'));
 // Descuento al mayor (reglas editables por el administrador)
-app.use('/api/descuento-mayor', authMiddleware, require('./routes/descuentoMayor'));
+app.use('/api/descuento-mayor', authMiddleware, cambiosConPermiso(['descuento_mayor']), require('./routes/descuentoMayor'));
 // Categorias
-app.use('/api/categorias', authMiddleware, require('./routes/categorias'));
+app.use('/api/categorias', authMiddleware, cambiosConPermiso(['categorias', 'productos']), require('./routes/categorias'));
 // Marcas
-app.use('/api/marcas', authMiddleware, require('./routes/marcas'));
+app.use('/api/marcas', authMiddleware, cambiosConPermiso(['marcas', 'productos']), require('./routes/marcas'));
 // Imágenes
 app.use('/api/images', require('./routes/imagenes'));
-app.use('/api/whatsapp', authMiddleware, whatsappRoutes);
+app.use('/api/whatsapp', authMiddleware, cambiosConPermiso([]), whatsappRoutes);
 // Nota: tamaños removidos — las presentaciones se manejan ahora vía `formulas`.
 
 app.use('/api/dashboard', authMiddleware, require('./routes/dashboard'));
 app.use('/api/alertas', authMiddleware, require('./routes/alertas'));
-app.use('/api/avisos-llegada', authMiddleware, avisosLlegadaRoutes);
+app.use('/api/avisos-llegada', authMiddleware, cambiosConPermiso(['avisos']), avisosLlegadaRoutes);
 
 app.get('/', (req, res) => {
   res.send('API REST Aromas funcionando');

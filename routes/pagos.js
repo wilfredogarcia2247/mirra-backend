@@ -4,6 +4,8 @@ const { neon } = require('@neondatabase/serverless');
 const sql = neon(process.env.DATABASE_URL);
 const { snapshotPaidOrderCommission } = require('../services/influencerCommissionSnapshots');
 const { requierePermiso } = require('../services/permisos');
+const { listarPagos, asegurarUsuarioPagos } = require('../services/pagosLista');
+const { usuarioActual } = require('../services/movimientosInventario');
 
 function validarPago(body) {
   if (!body.pedido_venta_id || isNaN(Number(body.pedido_venta_id)))
@@ -14,6 +16,17 @@ function validarPago(body) {
   if (!body.monto || isNaN(Number(body.monto))) return 'Monto requerido';
   return null;
 }
+
+// Pantalla Finanzas → Pagos: pagos de un período (días en hora de Venezuela), opcionalmente de un banco.
+// GET /api/pagos/lista?desde=2026-12-01&hasta=2026-12-31&banco_id=22
+router.get('/lista', requierePermiso('pagos'), async (req, res) => {
+  try {
+    const pagos = await listarPagos({ desde: req.query.desde, hasta: req.query.hasta, bancoId: req.query.banco_id });
+    res.json(pagos);
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
 
 router.get('/', async (req, res) => {
   try {
@@ -157,12 +170,13 @@ router.post('/', async (req, res) => {
       } catch (e) {}
     }
 
+    await asegurarUsuarioPagos(); // quién registra el pago (pantalla Pagos)
     const result =
-      await sql`INSERT INTO pagos (pedido_venta_id, forma_pago_id, banco_id, monto, referencia, fecha_transaccion, fecha, tasa, tasa_simbolo) VALUES (${pedido_venta_id}, ${forma_pago_id}, ${banco_id}, ${monto}, ${
+      await sql`INSERT INTO pagos (pedido_venta_id, forma_pago_id, banco_id, monto, referencia, fecha_transaccion, fecha, tasa, tasa_simbolo, usuario) VALUES (${pedido_venta_id}, ${forma_pago_id}, ${banco_id}, ${monto}, ${
         req.body.referencia || null
       }, ${req.body.fecha_transaccion || null}, NOW(), ${tasaVal || null}, ${
         tasaSimbolo || null
-      }) RETURNING *`;
+      }, ${usuarioActual()}) RETURNING *`;
     await snapshotPaidOrderCommission(pedido_venta_id, sql);
     res.status(201).json(result[0]);
   } catch (err) {

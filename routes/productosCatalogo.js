@@ -108,7 +108,7 @@ function crearCatalogo({ incluirOcultos = false, quitarAgotados = false } = {}) 
     let formulasRows = [];
     if (productIds.length > 0) {
       formulasRows = await sql`
-        SELECT id, producto_terminado_id AS producto_id, nombre AS formula_nombre, costo, precio_venta
+        SELECT id, producto_terminado_id AS producto_id, nombre AS formula_nombre, precio_venta
         FROM formulas WHERE producto_terminado_id = ANY(${productIds}) AND activo = TRUE ORDER BY producto_terminado_id, nombre
       `;
     }
@@ -127,11 +127,11 @@ function crearCatalogo({ incluirOcultos = false, quitarAgotados = false } = {}) 
         nombre: f.formula_nombre || null,
         cantidad: null,
         unidad: null,
-        costo: f.costo != null ? Number(f.costo) : null,
+        // Sin costo: este catálogo lo ve cualquiera en internet (antes mandaba el costo de cada tamaño).
+        // El pedido toma el costo de la base, no de aquí.
         precio_venta: f.precio_venta != null ? Number(f.precio_venta) : null,
         factor_multiplicador_venta: null,
         precio_calculado: null,
-        costo_pedido: f.costo != null ? Number(f.costo) : null,
         agotada: formulasSinEsencia.has(Number(f.id)),
         esencia_g: esencia.porFormula.get(Number(f.id)) ?? null,
       };

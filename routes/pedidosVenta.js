@@ -37,6 +37,7 @@ const {
   obtenerConfigDescuentoMayor,
 } = require('../services/descuentoMayor');
 const { usuarioActual } = require('../services/movimientosInventario');
+const { asegurarUsuarioPagos } = require('../services/pagosLista');
 
 const SLOW_QUERY_MS = Number(process.env.SLOW_QUERY_MS || 700);
 const PROFILE_QUERIES = String(process.env.PROFILE_QUERIES || 'true').toLowerCase() !== 'false';
@@ -1722,11 +1723,12 @@ async function completarPedidoTransaccional(pedidoId, options) {
           } catch (e) { }
         }
 
+        await asegurarUsuarioPagos(); // quién registra el pago (pantalla Pagos)
         const inserted = await sql`
-          INSERT INTO pagos (pedido_venta_id, forma_pago_id, banco_id, monto, referencia, fecha_transaccion, fecha, tasa, tasa_simbolo)
+          INSERT INTO pagos (pedido_venta_id, forma_pago_id, banco_id, monto, referencia, fecha_transaccion, fecha, tasa, tasa_simbolo, usuario)
           VALUES (${pedidoId}, ${pagoObj.forma_pago_id}, ${pagoObj.banco_id || null}, ${pagoObj.monto
           }, ${pagoObj.referencia || null}, ${pagoObj.fecha_transaccion || null}, NOW(), ${tasaVal || null
-          }, ${tasaSimbolo || null}) RETURNING *
+          }, ${tasaSimbolo || null}, ${usuarioActual()}) RETURNING *
         `;
         pagoInserted = inserted && inserted[0] ? inserted[0] : null;
       } catch (e) {
@@ -1918,11 +1920,12 @@ router.post('/:id/pagos', async (req, res) => {
         } catch (e) { }
       }
 
+      await asegurarUsuarioPagos(); // quién registra el pago (pantalla Pagos)
       const inserted = await sql`
-        INSERT INTO pagos (pedido_venta_id, forma_pago_id, banco_id, monto, referencia, fecha_transaccion, fecha, tasa, tasa_simbolo)
+        INSERT INTO pagos (pedido_venta_id, forma_pago_id, banco_id, monto, referencia, fecha_transaccion, fecha, tasa, tasa_simbolo, usuario)
         VALUES (${pedidoId}, ${pago.forma_pago_id}, ${pago.banco_id || null}, ${pago.monto}, ${pago.referencia || null
         }, ${pago.fecha_transaccion || null}, NOW(), ${tasaVal || null}, ${tasaSimbolo || null
-        }) RETURNING *
+        }, ${usuarioActual()}) RETURNING *
       `;
       await snapshotPaidOrderCommission(pedidoId, sql);
       await sql`COMMIT`;
