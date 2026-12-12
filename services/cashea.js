@@ -261,7 +261,10 @@ async function cargarPartes(pedidoId = null) {
         pv.nombre_cliente, pv.estado, pv.tasa_cambio_monto,
         (SELECT json_agg(json_build_object('monto', i.monto, 'moneda', b.moneda, 'tasa', i.tasa))
            FROM pagos i LEFT JOIN bancos b ON b.id = i.banco_id
-          WHERE i.pedido_venta_id = p.pedido_venta_id AND i.cashea_parte = 'inicial') AS iniciales
+          WHERE i.pedido_venta_id = p.pedido_venta_id AND i.cashea_parte = 'inicial') AS iniciales,
+        (SELECT json_agg(json_build_object('monto', o.monto, 'moneda', b.moneda, 'tasa', o.tasa))
+           FROM pagos o LEFT JOIN bancos b ON b.id = o.banco_id
+          WHERE o.pedido_venta_id = p.pedido_venta_id AND o.cashea_parte IS NULL) AS otros_pagos
       FROM pagos p
       LEFT JOIN pedidos_venta pv ON pv.id = p.pedido_venta_id
       WHERE p.cashea_parte = 'financiado' AND ($1::int IS NULL OR p.pedido_venta_id = $1::int)
@@ -295,6 +298,10 @@ async function cargarPartes(pedidoId = null) {
       ini[m] = (ini[m] || 0) + num(i.monto);
       inicialUsd += pagoEnUsd(i.monto, i.moneda, i.tasa, p.tasa_cambio_monto);
     }
+    // Total del pedido = lo financiado + la inicial + otros pagos que tenía antes
+    const otrosUsd = (Array.isArray(p.otros_pagos) ? p.otros_pagos : [])
+      .reduce((s, o) => s + pagoEnUsd(o.monto, o.moneda, o.tasa, p.tasa_cambio_monto), 0);
+    const pedidoTotal = dinero(num(p.monto) + inicialUsd + otrosUsd);
     const cancelado = String(p.estado || '').trim().toLowerCase().startsWith('cancel');
     for (const t of partesDe({ ...p, inicial_usd: inicialUsd }, tar)) {
       const k = clave(p.id, t.parte);
@@ -308,6 +315,8 @@ async function cargarPartes(pedidoId = null) {
         cuotas: p.cashea_cuotas == null ? null : Number(p.cashea_cuotas),
         orden: p.cashea_orden || null,
         financiado: dinero(p.monto),
+        inicial_usd: dinero(inicialUsd),
+        pedido_total: pedidoTotal,
         inicial: Object.entries(ini).map(([moneda, monto]) => ({ moneda, monto: dinero(monto) })),
         cancelado,
         ...t,
@@ -550,4 +559,5 @@ module.exports = {
   borrarDeposito,
   depositosEnPeriodo,
   semanaTexto,
+  pagoEnUsd,
 };
