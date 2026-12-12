@@ -2,8 +2,8 @@
 //
 // - Delivery: el cliente lo paga y sale igual hacia el domiciliario. No suma a "Te quedó".
 // - Los demás (bolsa de regalo, etc.) son dinero de la tienda: sí suman.
-// Se distinguen por el motivo; el Admin puede corregir uno desde Contabilidad (tabla contab_recargos), porque
-// los recargos de un pedido completado ya no se pueden cambiar. La misma regla está en el front: src/lib/recargoPedido.ts.
+// Se distinguen por el motivo (la lista del pedido está en el front, src/lib/recargoPedido.ts); el Admin puede corregir uno desde Contabilidad (tabla contab_recargos), porque
+// los recargos de un pedido completado ya no se pueden cambiar.
 
 const { RECOMPRA_CTES, ESTADOS_COMPLETADOS } = require('./clientesFrecuentes');
 
