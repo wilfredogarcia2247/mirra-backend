@@ -132,7 +132,7 @@ function fechaTienda(f) {
 }
 function categoriaDia(v) {
   const cat = texto(v, 40);
-  if (!c.CATEGORIAS_DIA.some((x) => x.id === cat)) throw falla(400, 'Elige qué gasto es (MRW, papelería, agua u otros)');
+  if (!c.CATEGORIAS_DIA.some((x) => x.id === cat)) throw falla(400, 'Elige qué gasto es (MRW, delivery a clientes, papelería, agua u otros)');
   return cat;
 }
 
@@ -370,6 +370,24 @@ router.delete('/sueldos/:id', manejar(async (req, res) => {
   if (!rows.length) throw falla(404, 'Pago no encontrado');
   await abierto(rows[0].mes);
   await sql`DELETE FROM contab_sueldos WHERE id = ${id}`;
+  res.json({ ok: true });
+}));
+
+// ---------------------------------------------------------------------------
+// Corregir si un recargo de un pedido es delivery (no suma) o no (suma). No cambia el pedido.
+// ---------------------------------------------------------------------------
+router.put('/recargos/:id', manejar(async (req, res) => {
+  soloVer(req);
+  const id = Number(req.params.id);
+  const { delivery } = req.body || {};
+  if (!Number.isInteger(id) || typeof delivery !== 'boolean') throw falla(400, 'Indica si el recargo es delivery o no');
+  const rows = await sql`SELECT TO_CHAR(COALESCE(pv.completado_en, pv.fecha), 'YYYY-MM') AS mes
+    FROM pedido_venta_ajustes a JOIN pedidos_venta pv ON pv.id = a.pedido_venta_id
+    WHERE a.id = ${id} AND a.tipo = 'recargo'`;
+  if (!rows.length) throw falla(404, 'Recargo no encontrado');
+  await abierto(rows[0].mes);
+  await sql`INSERT INTO contab_recargos (ajuste_id, delivery, usuario_id) VALUES (${id}, ${delivery}, ${req.contab.usuarioId})
+    ON CONFLICT (ajuste_id) DO UPDATE SET delivery = EXCLUDED.delivery, usuario_id = EXCLUDED.usuario_id, actualizado_en = NOW()`;
   res.json({ ok: true });
 }));
 

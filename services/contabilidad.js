@@ -12,6 +12,9 @@
 //   (influencer_comision_pagos, mes de su fecha_pago; decisión del dueño 2026-12-09). No anotarlas en Otros.
 // - Gastos mensuales: una lista fija (plantilla) que se copia cada mes en "pendiente".
 // - Gastos del día a día (MRW, papelería, agua, otros): los anota la tienda uno por uno.
+// - Delivery a clientes: lo paga el cliente como recargo del pedido y sale igual hacia el domiciliario. Se anota en el
+//   día a día para ver cuánto salió, pero NO resta (decisión del dueño 2026-12-12). Los demás recargos de los pedidos
+//   (bolsa de regalo, etc.) sí suman: ver services/recargosPedido.js.
 // - Mercancía (esencias, frascos, bolsas...): es gasto y resta el mes en que se paga.
 // - Sueldos semanales: la semana va de lunes a domingo y cuenta en el mes que tiene más días de ella
 //   (el mes de su jueves), aunque se pague después.
@@ -19,6 +22,7 @@
 
 const { RECOMPRA_CTES, ESTADOS_COMPLETADOS } = require('./clientesFrecuentes');
 const { datosPeriodo, LINEAS_CTE } = require('./reporteComparativo');
+const { recargosDelPeriodo } = require('./recargosPedido');
 
 const ZONA = 'America/Caracas';
 const MONEDAS = ['USD', 'BS', 'USDT'];
@@ -34,6 +38,7 @@ const CUENTAS = [
 const CLASES = ['mensual', 'dia', 'compra', 'otro'];
 const CATEGORIAS_DIA = [
   { id: 'mrw', nombre: 'Delivery a MRW' },
+  { id: 'delivery', nombre: 'Delivery a clientes', no_resta: true },
   { id: 'papeleria', nombre: 'Papelería' },
   { id: 'agua', nombre: 'Agua' },
   { id: 'otros', nombre: 'Otros' },
@@ -207,6 +212,13 @@ function asegurarContabilidad(sql) {
         nota TEXT,
         creado_por INTEGER,
         creado_en TIMESTAMPTZ DEFAULT NOW()
+      )`;
+      // Recargos de pedidos que el Admin corrigió a mano: es delivery (no suma) o no (suma)
+      await sql`CREATE TABLE IF NOT EXISTS contab_recargos (
+        ajuste_id INTEGER PRIMARY KEY,
+        delivery BOOLEAN NOT NULL,
+        usuario_id INTEGER,
+        actualizado_en TIMESTAMPTZ DEFAULT NOW()
       )`;
       await sql`CREATE TABLE IF NOT EXISTS contab_meses (
         mes TEXT PRIMARY KEY,
@@ -479,7 +491,7 @@ const suma = (lista, f = (x) => x.monto_usd) => dinero(lista.reduce((s, x) => s 
 async function resumenMes(sql, mes) {
   await asegurarContabilidad(sql);
   await copiarMensuales(sql, mes);
-  const [ventas, regalias, comisiones, comisionesPagadas, gastos, sueldos, ingresos, cfg, mesRow, tasa, borrados] = await Promise.all([
+  const [ventas, regalias, comisiones, comisionesPagadas, gastos, sueldos, ingresos, cfg, mesRow, tasa, borrados, recargos] = await Promise.all([
     ventasDelMes(sql, mes),
     regaliasDelMes(sql, mes),
     comisionesDelMes(sql, mes),
@@ -491,6 +503,7 @@ async function resumenMes(sql, mes) {
     sql`SELECT mes, cerrado, cerrado_en, cerrado_por, resumen FROM contab_meses WHERE mes = ${mes}`,
     tasaActiva(sql),
     borradosDelMes(sql, mes),
+    recargosDelPeriodo(sql, limitesMes(mes).inicio, limitesMes(mes).fin),
   ]);
   const anterior = await sql`SELECT resumen FROM contab_meses WHERE mes = ${mesAnterior(mes)} AND cerrado = TRUE`;
 
@@ -507,7 +520,10 @@ async function resumenMes(sql, mes) {
   const sueldosPendientes = suma(sueldos.filas.filter((f) => f.estado !== 'pagado'));
   const mensualesPagados = suma(pagado(sinPrestamo));
   const mensualesPendientes = suma(pendiente(sinPrestamo));
-  const diaTotal = suma(dia);
+  // El delivery a clientes se ve aparte: no resta
+  const noResta = new Set(CATEGORIAS_DIA.filter((x) => x.no_resta).map((x) => x.id));
+  const diaTotal = suma(dia.filter((g) => !noResta.has(g.categoria)));
+  const deliveryPagado = suma(dia.filter((g) => g.categoria === 'delivery'));
   const otrosTotal = suma(otros);
   const comprasTotal = suma(compras);
   const ingresosTotal = suma(ingresos);
@@ -517,7 +533,7 @@ async function resumenMes(sql, mes) {
   // ¿Quedó anotado a mano en Otros algún pago de comisión? Se contaría dos veces: se avisa en la pantalla.
   const otrosComision = otros.filter((g) => g.categoria !== 'cashea' && /comisi/i.test(`${g.descripcion || ''} ${g.nota || ''}`) && !/cashea/i.test(`${g.descripcion || ''}`));
   const gananciaBruta = dinero(ventas.ventas - ventas.costo);
-  const teQuedo = dinero(ventas.ventas + ingresosTotal - gastosMes);
+  const teQuedo = dinero(ventas.ventas + recargos.otros + ingresosTotal - gastosMes);
   const prestamoPagado = suma(pagado(prestamo));
   const cuota = num(cfg.prestamo_cuota);
   const cuotaMes = prestamoPagado > 0 ? prestamoPagado : cuota;
@@ -576,6 +592,10 @@ async function resumenMes(sql, mes) {
       pendiente_por_pagar: dinero(mensualesPendientes + sueldosPendientes),
       compras_mercancia: comprasTotal,
       ingresos_extra: ingresosTotal,
+      recargos_otros: recargos.otros,
+      // Solo datos (ni suman ni restan): delivery cobrado a los clientes y pagado a los domiciliarios
+      delivery_cobrado: recargos.delivery,
+      delivery_pagado: deliveryPagado,
       vs_anterior: prev ? { ventas: cambio(ventas.ventas, prev.ventas), te_quedo: cambio(teQuedo, prev.te_quedo) } : null,
     },
     indicadores: {
@@ -604,6 +624,7 @@ async function resumenMes(sql, mes) {
     compras,
     otros,
     ingresos,
+    recargos: recargos.lista,
     borrados,
   };
 }
