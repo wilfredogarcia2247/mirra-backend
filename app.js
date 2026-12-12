@@ -151,17 +151,20 @@ app.use('/api', authMiddleware, recordarUsuario, (req, res, next) => {
 // cambiosConPermiso: consultar es libre para el personal; crear, editar o borrar pide el permiso
 // de la pantalla (el admin siempre pasa). Ver services/permisos.js.
 const { cambiosConPermiso } = require('./services/permisos');
+// ocultarCostos: los costos solo los ve quien tiene "Contabilidad (ver todo)" (Admin); ver services/ocultarCostos.js
+const { ocultarCostos } = require('./services/ocultarCostos');
+const SIN_TOCAR_REPORTES = /^\/(stats|cupones-resumen|cierre-diario|reportes-|reporte-comparativo|rentabilidad|ranking-fragancias|clientes-)/;
 // Lista para "Agregar producto" en un pedido del panel: con ocultos y sin agotados (antes de /api/productos)
-app.use('/api/productos/para-pedido', authMiddleware, require('./routes/productosCatalogo').paraPedido);
-app.use('/api/productos', authMiddleware, cambiosConPermiso(['productos']), require('./routes/productos'));
-app.use('/api/almacenes', authMiddleware, cambiosConPermiso(['almacenes']), require('./routes/almacenes'));
+app.use('/api/productos/para-pedido', authMiddleware, ocultarCostos(), require('./routes/productosCatalogo').paraPedido);
+app.use('/api/productos', authMiddleware, cambiosConPermiso(['productos']), ocultarCostos(), require('./routes/productos'));
+app.use('/api/almacenes', authMiddleware, cambiosConPermiso(['almacenes']), ocultarCostos(), require('./routes/almacenes'));
 app.use('/api/sucursales', authMiddleware, require('./routes/sucursales'));
 // Usuarios (lista) - requiere token
 app.use('/api/users', authMiddleware, require('./routes/users'));
-app.use('/api/formulas', authMiddleware, cambiosConPermiso(['formulas']), require('./routes/formulas'));
-app.use('/api/ordenes-produccion', authMiddleware, cambiosConPermiso(['pedidos']), require('./routes/ordenesProduccion'));
-app.use('/api/inventario', authMiddleware, cambiosConPermiso(['productos', 'almacenes']), require('./routes/inventario'));
-app.use('/api/pedidos-venta', authMiddleware, cambiosConPermiso(['pedidos'], (req) => (/^\/\d+\/pagos\/?$/.test(req.path) ? ['pagos'] : [])), require('./routes/pedidosVenta'));
+app.use('/api/formulas', authMiddleware, cambiosConPermiso(['formulas']), ocultarCostos(), require('./routes/formulas'));
+app.use('/api/ordenes-produccion', authMiddleware, cambiosConPermiso(['pedidos']), ocultarCostos(), require('./routes/ordenesProduccion'));
+app.use('/api/inventario', authMiddleware, cambiosConPermiso(['productos', 'almacenes']), ocultarCostos(), require('./routes/inventario'));
+app.use('/api/pedidos-venta', authMiddleware, cambiosConPermiso(['pedidos'], (req) => (/^\/\d+\/pagos\/?$/.test(req.path) ? ['pagos'] : [])), ocultarCostos({ excepto: SIN_TOCAR_REPORTES }), require('./routes/pedidosVenta'));
 app.use('/api/bancos', authMiddleware, cambiosConPermiso(['bancos']), require('./routes/bancos'));
 app.use('/api/formas-pago', authMiddleware, cambiosConPermiso(['bancos']), require('./routes/formasPago'));
 app.use('/api/pagos', authMiddleware, cambiosConPermiso(['pedidos', 'pagos']), require('./routes/pagos'));

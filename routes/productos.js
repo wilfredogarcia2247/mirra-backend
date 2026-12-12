@@ -235,7 +235,7 @@ router.put('/:id', async (req, res) => {
     // Evitar sobrescribir image_url con NULL cuando el cliente no envía ese campo.
     // COALESCE(${image_url}, image_url) usará el valor enviado o mantendrá el existente.
     const result = await sql`
-      UPDATE productos SET nombre=${nombre}, unidad=${unidad}, stock=${stock}, costo=${costo}, precio_venta=${precio_venta}, image_url=COALESCE(${image_url}, image_url), categoria_id=CASE WHEN ${cats.enviado} THEN ${cats.principal}::int ELSE categoria_id END, marca_id=${marca_id}, visible_en_catalogo=${visible_en_catalogo !== undefined ? Boolean(visible_en_catalogo) : true}, destacado=COALESCE(${destacado ?? null}, destacado)
+      UPDATE productos SET nombre=${nombre}, unidad=${unidad}, stock=${stock}, costo=COALESCE(${costo ?? null}, costo), precio_venta=${precio_venta}, image_url=COALESCE(${image_url}, image_url), categoria_id=CASE WHEN ${cats.enviado} THEN ${cats.principal}::int ELSE categoria_id END, marca_id=${marca_id}, visible_en_catalogo=${visible_en_catalogo !== undefined ? Boolean(visible_en_catalogo) : true}, destacado=COALESCE(${destacado ?? null}, destacado)
       WHERE id = ${req.params.id} RETURNING *
     `;
     if (result.length === 0) return res.status(404).json({ error: 'No encontrado' });

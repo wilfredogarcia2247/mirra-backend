@@ -7,11 +7,12 @@ const { mlDe } = require('../services/descuentoMayor');
 const crearTamanoMasivo = require('../services/crearTamanoMasivo');
 const { requierePermiso } = require('../services/permisos');
 
-function validarFormula(body) {
+function validarFormula(body, { sinCostos = false } = {}) {
   if (!body.producto_terminado_id || isNaN(Number(body.producto_terminado_id)))
     return 'ID de producto terminado requerido';
   if (!body.nombre || typeof body.nombre !== 'string') return 'Nombre de fórmula requerido';
-  if (body.costo == null || isNaN(Number(body.costo)))
+  // Quien no ve costos no los manda (el servidor pone el de Costo por frasco o deja el que había)
+  if (!sinCostos && (body.costo == null || isNaN(Number(body.costo))))
     return 'Costo de la fórmula requerido y debe ser numérico';
   if (body.precio_venta == null || isNaN(Number(body.precio_venta)))
     return 'Precio de venta de la fórmula requerido y debe ser numérico';
@@ -324,7 +325,7 @@ router.patch('/by-like', async (req, res) => {
 });
 
 router.post('/', async (req, res) => {
-  const error = validarFormula(req.body);
+  const error = validarFormula(req.body, { sinCostos: req.sinCostos });
   if (error) return res.status(400).json({ error });
   try {
     // Asegurar columna nombre en DB si por alguna razón la migración no se ejecutó
@@ -340,7 +341,7 @@ router.post('/', async (req, res) => {
     const { producto_terminado_id, componentes, nombre } = req.body;
     const { precio_venta } = req.body;
     // Si el tamaño está en Contabilidad → Costo por frasco, manda ese costo (no el que calcula la pantalla)
-    const costo = (await costoFrasco.costoPara(sql, nombre)) ?? req.body.costo;
+    const costo = (await costoFrasco.costoPara(sql, nombre)) ?? req.body.costo ?? 0;
     // `tamano_id` es legacy y ya no se utiliza: las presentaciones se modelan como filas en `formulas`.
     const formula = await sql`
       INSERT INTO formulas (producto_terminado_id, nombre, costo, precio_venta)
@@ -365,7 +366,7 @@ router.post('/', async (req, res) => {
 router.put('/:id', async (req, res) => {
   const formulaId = Number(req.params.id);
   if (isNaN(formulaId)) return res.status(400).json({ error: 'ID inválido' });
-  const error = validarFormula(req.body);
+  const error = validarFormula(req.body, { sinCostos: req.sinCostos });
   if (error) return res.status(400).json({ error });
   try {
     // Asegurar columna nombre en DB si por alguna razón la migración no se ejecutó
@@ -375,7 +376,8 @@ router.put('/:id', async (req, res) => {
     const { producto_terminado_id, componentes, nombre } = req.body;
     const { precio_venta } = req.body;
     // Si el tamaño está en Contabilidad → Costo por frasco, manda ese costo (no el que calcula la pantalla)
-    const costo = (await costoFrasco.costoPara(sql, nombre)) ?? req.body.costo;
+    // Sin costo enviado (usuario que no ve costos) se deja el que ya tenía
+    const costo = (await costoFrasco.costoPara(sql, nombre)) ?? req.body.costo ?? null;
     const activo = req.body.activo !== undefined ? Boolean(req.body.activo) : undefined;
     await sql`BEGIN`;
     // Verificar que la fórmula exista
@@ -386,9 +388,9 @@ router.put('/:id', async (req, res) => {
     }
     // Actualizar fórmula
     if (activo !== undefined) {
-      await sql`UPDATE formulas SET producto_terminado_id = ${producto_terminado_id}, nombre = ${nombre}, costo = ${costo}, precio_venta = ${precio_venta}, activo = ${activo} WHERE id = ${formulaId}`;
+      await sql`UPDATE formulas SET producto_terminado_id = ${producto_terminado_id}, nombre = ${nombre}, costo = COALESCE(${costo}, costo), precio_venta = ${precio_venta}, activo = ${activo} WHERE id = ${formulaId}`;
     } else {
-      await sql`UPDATE formulas SET producto_terminado_id = ${producto_terminado_id}, nombre = ${nombre}, costo = ${costo}, precio_venta = ${precio_venta} WHERE id = ${formulaId}`;
+      await sql`UPDATE formulas SET producto_terminado_id = ${producto_terminado_id}, nombre = ${nombre}, costo = COALESCE(${costo}, costo), precio_venta = ${precio_venta} WHERE id = ${formulaId}`;
     }
     // Reemplazar componentes: eliminar existentes e insertar nuevos
     await sql`DELETE FROM formula_componentes WHERE formula_id = ${formulaId}`;
