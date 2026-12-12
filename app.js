@@ -34,6 +34,25 @@ const corsOptions = {
 app.use(cors(corsOptions));
 app.options('*', cors(corsOptions)); // Habilitar pre-flight para todas las rutas
 
+// Errores del servidor (500 o más): el visitante sin sesión no ve el detalle técnico
+// (p. ej. "column xyz does not exist"); el detalle queda en el registro del servidor.
+// El personal con sesión sigue viendo el detalle (ayuda a saber qué pasó, p. ej. al completar un pedido).
+// Los avisos normales (400, 404, 409...) no cambian.
+const ERROR_GENERICO = 'Ocurrió un error. Intenta de nuevo en un momento.';
+app.use((req, res, next) => {
+  const json = res.json.bind(res);
+  res.json = (datos) => {
+    if (res.statusCode >= 500 && !req.user && datos && typeof datos === 'object' && !Array.isArray(datos)) {
+      console.error(`[error oculto al visitante] ${req.method} ${req.originalUrl}:`, datos.error || datos.message || datos);
+      const limpio = { ...datos, error: ERROR_GENERICO };
+      for (const campo of ['message', 'detalle', 'details', 'detail', 'stack']) delete limpio[campo];
+      return json(limpio);
+    }
+    return json(datos);
+  };
+  next();
+});
+
 // Human-friendly colorized console logger
 app.use((req, res, next) => {
   const start = Date.now();
@@ -107,7 +126,11 @@ function clientesSoloLookupPublico(req, res, next) {
   });
 }
 app.use('/api/clientes', clientesSoloLookupPublico, require('./routes/clientes'));
-app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerDocument));
+// Mapa de rutas (Swagger): solo en local. En producción (NODE_ENV=production en el Dockerfile) no existe,
+// para no darle a nadie la lista de todas las rutas del servidor.
+if (process.env.NODE_ENV !== 'production') {
+  app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerDocument));
+}
 
 // Permitir creación pública de pedidos de venta sin token (POST)
 // Montamos antes de las rutas protegidas para que solo el POST quede público
