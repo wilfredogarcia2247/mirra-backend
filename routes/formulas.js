@@ -193,7 +193,7 @@ router.patch('/por-tamano/activo', async (req, res) => {
 // Crear tamaño en masa (p. ej. llega el 10 ml): receta de Contabilidad → Costo por frasco, fórmulas inactivas.
 // GET  /api/formulas/por-tamano/crear                 → tamaños de Costo por frasco y cuántos perfumes no los tienen
 // GET  /api/formulas/por-tamano/crear?ml=10           → resumen (no escribe nada)
-// POST /api/formulas/por-tamano/crear  { ml, precio_venta, incluir_ocultos } → crea las que faltan
+// POST /api/formulas/por-tamano/crear  { ml, precio_venta, incluir_ocultos, producto_ids } → crea las de los perfumes marcados
 // (sin ocultos por defecto; ?ocultos=1 en el resumen para incluirlos)
 router.get('/por-tamano/crear', requierePermiso('formulas'), async (req, res) => {
   try {
@@ -205,9 +205,27 @@ router.get('/por-tamano/crear', requierePermiso('formulas'), async (req, res) =>
 });
 router.post('/por-tamano/crear', requierePermiso('formulas'), async (req, res) => {
   try {
-    const r = await crearTamanoMasivo.crear(sql, req.body?.ml, req.body?.precio_venta, { incluirOcultos: req.body?.incluir_ocultos === true });
+    const r = await crearTamanoMasivo.crear(sql, req.body?.ml, req.body?.precio_venta, { incluirOcultos: req.body?.incluir_ocultos === true, productoIds: req.body?.producto_ids });
     console.log(`[formulas] crear tamaño en masa ${r.ml} ml: ${r.creadas} creadas, ${r.saltados.length} saltadas (usuario ${req.user?.id})`);
     res.json({ success: true, ...r });
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+// Crear todos los tamaños de un perfume (también uno nuevo sin fórmulas).
+// GET  /api/formulas/por-perfume/crear → perfumes, esencias y tamaños con precio sugerido
+// POST /api/formulas/por-perfume/crear { producto_id, esencia_id, tamanos: [{ ml, precio_venta }], activar }
+router.get('/por-perfume/crear', requierePermiso('formulas'), async (req, res) => {
+  try {
+    res.json(await crearTamanoMasivo.datosPerfume(sql));
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+router.post('/por-perfume/crear', requierePermiso('formulas'), async (req, res) => {
+  try {
+    res.status(201).json({ success: true, ...(await crearTamanoMasivo.crearDePerfume(sql, req.body)) });
   } catch (err) {
     res.status(err.status || 500).json({ error: err.message });
   }
