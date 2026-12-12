@@ -515,7 +515,7 @@ async function resumenMes(sql, mes) {
   // Todo lo pagado en el mes, mercancía y comisiones pagadas incluidas (regalías y comisiones ganadas no: no sacan dinero)
   const gastosMes = dinero(mensualesPagados + sueldosPagados + diaTotal + otrosTotal + comprasTotal + comisionesPagadasTotal);
   // ¿Quedó anotado a mano en Otros algún pago de comisión? Se contaría dos veces: se avisa en la pantalla.
-  const otrosComision = otros.filter((g) => /comisi/i.test(`${g.descripcion || ''} ${g.nota || ''}`));
+  const otrosComision = otros.filter((g) => g.categoria !== 'cashea' && /comisi/i.test(`${g.descripcion || ''} ${g.nota || ''}`) && !/cashea/i.test(`${g.descripcion || ''}`));
   const gananciaBruta = dinero(ventas.ventas - ventas.costo);
   const teQuedo = dinero(ventas.ventas + ingresosTotal - gastosMes);
   const prestamoPagado = suma(pagado(prestamo));

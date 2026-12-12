@@ -6,6 +6,7 @@ const { snapshotPaidOrderCommission } = require('../services/influencerCommissio
 const { requierePermiso } = require('../services/permisos');
 const { listarPagos, asegurarUsuarioPagos } = require('../services/pagosLista');
 const { usuarioActual } = require('../services/movimientosInventario');
+const cashea = require('../services/cashea');
 
 function validarPago(body) {
   if (!body.pedido_venta_id || isNaN(Number(body.pedido_venta_id)))
@@ -16,6 +17,60 @@ function validarPago(body) {
   if (!body.monto || isNaN(Number(body.monto))) return 'Monto requerido';
   return null;
 }
+
+// Cashea: lo que debe, por semana (Finanzas → Pagos → "Por cobrar a Cashea")
+router.get('/cashea', requierePermiso('pagos'), async (req, res) => {
+  try {
+    const cuenta = await cashea.cuentaCashea();
+    res.json({ ...(await cashea.porCobrar()), cuenta });
+  } catch (err) {
+    console.error('Error en por cobrar a Cashea:', err);
+    res.status(err.status || 500).json({ error: err.status ? err.message : 'Error leyendo lo que debe Cashea' });
+  }
+});
+
+// Cuenta "Cashea" (banco y forma de pago); se crea sola la primera vez. La usa el pedido al pagar con Cashea.
+router.get('/cashea/cuenta', async (req, res) => {
+  try {
+    res.json(await cashea.cuentaCashea());
+  } catch (err) {
+    console.error('Error en cuenta Cashea:', err);
+    res.status(500).json({ error: 'Error preparando la cuenta Cashea' });
+  }
+});
+
+// Partes de Cashea de un pedido (cobrada / llega ≈ fecha), para verlas en su ventana; lectura para el personal
+router.get('/cashea/pedido/:id', async (req, res) => {
+  try {
+    res.json(await cashea.casheaDePedido(req.params.id));
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message });
+    console.error('Error leyendo Cashea del pedido:', err);
+    res.status(500).json({ error: 'Error leyendo Cashea del pedido' });
+  }
+});
+
+// "Llegó el depósito" y deshacerlo: anotan o quitan la comisión en Contabilidad, por eso solo con ese permiso
+router.post('/cashea/depositos', requierePermiso('contabilidad'), async (req, res) => {
+  try {
+    const dep = await cashea.registrarDeposito(req.body, usuarioActual(), Number(req.user?.id) || null);
+    res.status(201).json(dep);
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message });
+    console.error('Error registrando depósito de Cashea:', err);
+    res.status(500).json({ error: 'Error registrando el depósito' });
+  }
+});
+
+router.delete('/cashea/depositos/:id', requierePermiso('contabilidad'), async (req, res) => {
+  try {
+    res.json(await cashea.borrarDeposito(req.params.id, usuarioActual(), Number(req.user?.id) || null));
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message });
+    console.error('Error deshaciendo depósito de Cashea:', err);
+    res.status(500).json({ error: 'Error deshaciendo el depósito' });
+  }
+});
 
 // Pantalla Finanzas → Pagos: pagos de un período (días en hora de Venezuela), opcionalmente de un banco.
 // GET /api/pagos/lista?desde=2026-12-01&hasta=2026-12-31&banco_id=22
@@ -51,6 +106,9 @@ router.get('/', async (req, res) => {
       fecha: r.fecha,
       tasa: r.tasa,
       tasa_simbolo: r.tasa_simbolo,
+      cashea_parte: r.cashea_parte || null,
+      cashea_cuotas: r.cashea_cuotas ?? null,
+      cashea_orden: r.cashea_orden || null,
       banco: r.banco_id ? { id: r.banco_id, nombre: r.banco_nombre, moneda: r.banco_moneda } : null,
       forma_pago: r.forma_pago_id
         ? { id: r.forma_pago_id, nombre: r.forma_nombre, detalles: r.forma_detalles }

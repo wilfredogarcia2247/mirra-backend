@@ -2,7 +2,8 @@
 // los perfumes que todavía no la tienen, con la receta de Contabilidad → Costo por frasco:
 //   esencia del perfume + alcohol + fijador, en las cantidades de ese tamaño; costo de esa tabla; precio que se escribe.
 // Las fórmulas se crean INACTIVAS: se prenden después con Activar / Inactivar por tamaño.
-// No toca fórmulas que ya existen, inventario ni pedidos. Incluye perfumes ocultos en la tienda.
+// No toca fórmulas que ya existen, inventario ni pedidos. Por defecto solo perfumes visibles en la tienda;
+// los ocultos solo si se pide (incluirOcultos), porque suelen ser viejos o repetidos (2026-12-12, decisión del dueño).
 const costoFrasco = require('./costoFrasco');
 const { mlDe } = require('./descuentoMayor');
 
@@ -53,7 +54,7 @@ async function alcoholYFijador(sql) {
  * Arma el plan sin escribir nada: qué se crearía, quién ya lo tiene y quién se salta (y por qué).
  * Lanza error 400 si el tamaño no está en Costo por frasco o falta el alcohol/fijador.
  */
-async function planear(sql, mlEntrada) {
+async function planear(sql, mlEntrada, { incluirOcultos = false } = {}) {
   const ml = leerMl(mlEntrada);
   if (ml == null) throw falla('Escribe un tamaño válido en ml');
   const receta = await recetaDe(sql, ml);
@@ -66,9 +67,11 @@ async function planear(sql, mlEntrada) {
   if (receta.fijador_g > 0 && !fijador) throw falla('No encontré el fijador en las fórmulas actuales');
 
   const formulas = await sql`
-    SELECT f.id, f.producto_terminado_id, f.nombre, f.activo, p.nombre AS perfume
+    SELECT f.id, f.producto_terminado_id, f.nombre, f.activo, p.nombre AS perfume,
+      COALESCE(p.visible_en_catalogo, TRUE) AS visible
     FROM formulas f JOIN productos p ON p.id = f.producto_terminado_id
     WHERE f.producto_terminado_id IS NOT NULL
+      AND (${incluirOcultos} OR COALESCE(p.visible_en_catalogo, TRUE))
     ORDER BY f.producto_terminado_id, f.id`;
   const componentes = await sql`
     SELECT fc.formula_id, fc.materia_prima_id, fc.unidad, p.nombre
@@ -93,51 +96,68 @@ async function planear(sql, mlEntrada) {
   let yaTienen = 0;
   for (const [productoId, lista] of porPerfume) {
     const perfume = lista[0].perfume;
+    const oculto = !lista[0].visible;
     if (lista.some((f) => mismoMl(mlDe(f.nombre), ml))) { yaTienen += 1; continue; }
     // Fórmula modelo: la activa más reciente con tamaño en el nombre (si no hay activa, la más reciente)
     const conMl = lista.filter((f) => mlDe(f.nombre) != null);
     const modelo = [...conMl].reverse().find((f) => f.activo) || conMl[conMl.length - 1];
-    if (!modelo) { saltados.push({ producto_id: productoId, perfume, motivo: 'Ninguna fórmula tiene el tamaño en el nombre' }); continue; }
+    if (!modelo) { saltados.push({ producto_id: productoId, perfume, oculto, motivo: 'Ninguna fórmula tiene el tamaño en el nombre' }); continue; }
     // Esencia: la del modelo; si no queda clara, la de todas sus fórmulas
     let esencias = [...new Set((compsDe.get(modelo.id) || []).filter(esEsencia).map((c) => c.materia_prima_id))];
     if (esencias.length !== 1) {
       esencias = [...new Set(lista.flatMap((f) => compsDe.get(f.id) || []).filter(esEsencia).map((c) => c.materia_prima_id))];
     }
     if (esencias.length !== 1) {
-      saltados.push({ producto_id: productoId, perfume, motivo: esencias.length ? `Tiene ${esencias.length} posibles esencias` : 'No se encontró su esencia' });
+      saltados.push({ producto_id: productoId, perfume, oculto, motivo: esencias.length ? `Tiene ${esencias.length} posibles esencias` : 'No se encontró su esencia' });
       continue;
     }
     const nombre = modelo.nombre.replace(ML_EN_NOMBRE, (_, _n, espacio) => `${textoMl(ml)}${espacio}ml`);
-    if (!mismoMl(mlDe(nombre), ml)) { saltados.push({ producto_id: productoId, perfume, motivo: 'No se pudo armar el nombre' }); continue; }
-    crear.push({ producto_id: productoId, perfume, nombre, esencia_id: esencias[0] });
+    if (!mismoMl(mlDe(nombre), ml)) { saltados.push({ producto_id: productoId, perfume, oculto, motivo: 'No se pudo armar el nombre' }); continue; }
+    crear.push({ producto_id: productoId, perfume, oculto, nombre, esencia_id: esencias[0] });
   }
   saltados.sort((a, b) => String(a.perfume).localeCompare(String(b.perfume)));
   return { ml, receta, alcohol, fijador, crear, saltados, ya_tienen: yaTienen };
 }
 
-/** Tamaños de Costo por frasco y cuántos perfumes no tienen cada uno (para los botones de la pantalla). */
+/**
+ * Tamaños de Costo por frasco y cuántos perfumes no tienen cada uno (para los botones de la pantalla):
+ * faltan = visibles en la tienda; faltan_ocultos = ocultos aparte. sin_receta = tamaños que ya tienen fórmulas
+ * pero no están en Costo por frasco (no se pueden usar aquí hasta agregarlos ahí).
+ */
 async function tamanosParaCrear(sql) {
   const cfg = await costoFrasco.leer(sql);
   const tamanos = (cfg?.tamanos || []).map((t) => Number(t.ml)).filter((ml) => ml > 0).sort((a, b) => a - b);
-  if (!tamanos.length) return { tamanos: [], costo_frasco_guardado: !!cfg };
-  const rows = await sql`SELECT producto_terminado_id, nombre FROM formulas WHERE producto_terminado_id IS NOT NULL`;
-  const mlsDe = new Map();
+  const rows = await sql`SELECT f.producto_terminado_id, f.nombre, COALESCE(p.visible_en_catalogo, TRUE) AS visible
+    FROM formulas f JOIN productos p ON p.id = f.producto_terminado_id WHERE f.producto_terminado_id IS NOT NULL`;
+  const perfumes = new Map();
   for (const f of rows) {
-    if (!mlsDe.has(f.producto_terminado_id)) mlsDe.set(f.producto_terminado_id, []);
-    mlsDe.get(f.producto_terminado_id).push(mlDe(f.nombre));
+    if (!perfumes.has(f.producto_terminado_id)) perfumes.set(f.producto_terminado_id, { visible: f.visible, mls: [] });
+    perfumes.get(f.producto_terminado_id).mls.push(mlDe(f.nombre));
   }
+  const lista = [...perfumes.values()];
+  const conTamano = new Map();
+  for (const p of lista) {
+    for (const ml of new Set(p.mls.filter((x) => x != null))) conTamano.set(ml, (conTamano.get(ml) || 0) + 1);
+  }
+  const sinReceta = [...conTamano.entries()]
+    .filter(([ml]) => !tamanos.some((t) => mismoMl(t, ml)))
+    .map(([ml, n]) => ({ ml, perfumes: n }))
+    .sort((a, b) => a.ml - b.ml);
   return {
-    costo_frasco_guardado: true,
-    tamanos: tamanos.map((ml) => ({
-      ml,
-      faltan: [...mlsDe.values()].filter((l) => !l.some((x) => mismoMl(x, ml))).length,
-    })),
+    costo_frasco_guardado: !!cfg,
+    perfumes_visibles: lista.filter((p) => p.visible).length,
+    perfumes_ocultos: lista.filter((p) => !p.visible).length,
+    tamanos: tamanos.map((ml) => {
+      const faltan = lista.filter((p) => !p.mls.some((x) => mismoMl(x, ml)));
+      return { ml, faltan: faltan.filter((p) => p.visible).length, faltan_ocultos: faltan.filter((p) => !p.visible).length };
+    }),
+    sin_receta: sinReceta,
   };
 }
 
 /** Resumen para la pantalla (no escribe nada). */
-async function vistaPrevia(sql, ml) {
-  const p = await planear(sql, ml);
+async function vistaPrevia(sql, ml, opciones = {}) {
+  const p = await planear(sql, ml, opciones);
   return {
     ml: p.ml,
     receta: p.receta,
@@ -146,15 +166,18 @@ async function vistaPrevia(sql, ml) {
     a_crear: p.crear.length,
     ya_tienen: p.ya_tienen,
     ejemplos: p.crear.slice(0, 3).map((c) => c.nombre),
+    incluye_ocultos: !!opciones.incluirOcultos,
+    lista: p.crear.map((c) => ({ perfume: c.perfume, nombre: c.nombre, oculto: c.oculto }))
+      .sort((x, y) => String(x.perfume).localeCompare(String(y.perfume))),
     saltados: p.saltados,
   };
 }
 
 /** Crea las fórmulas (inactivas) en dos inserciones. Devuelve cuántas creó y las que saltó. */
-async function crear(sql, mlEntrada, precioEntrada) {
+async function crear(sql, mlEntrada, precioEntrada, opciones = {}) {
   const precio = Number(String(precioEntrada ?? '').replace(',', '.'));
   if (!Number.isFinite(precio) || precio <= 0) throw falla('Escribe un precio de venta mayor que 0');
-  const p = await planear(sql, mlEntrada);
+  const p = await planear(sql, mlEntrada, opciones);
   if (!p.crear.length) return { ml: p.ml, creadas: 0, ya_tienen: p.ya_tienen, saltados: p.saltados };
 
   const n = p.crear.length;
