@@ -1,11 +1,9 @@
 // Cashea (2026-12-12, maqueta aprobada maquetas/estilo-nuevo/panel-cashea-*.html).
 // - En el pedido: la inicial que paga el cliente entra a su banco como cualquier pago, y la parte que
 //   financia Cashea queda como otro pago en la cuenta "Cashea" (en $, "por cobrar").
-// - En Finanzas → Pagos: lo que Cashea debe, por semana (lunes a domingo, según la fecha del pago).
-//   "Llegó el depósito" guarda lo que llegó al banco (tabla cashea_depositos). La comisión (lo que el
-//   dueño escribe según el reporte de Cashea) se anota como gasto "Comisión de Cashea" en Contabilidad.
-//   Lo que no llegó ni es comisión sigue por cobrar (6 cuotas: Cashea adelanta una parte y paga el resto
-//   después), así una semana puede quedar "cobrada en parte".
+// - En Finanzas → Pagos: lo que Cashea debe, por partes (3 cuotas: todo en la semana de la venta; 6 cuotas: la mitad
+//   esa semana y la otra mitad 42 días después). "Llegó el depósito" guarda lo que llegó (tabla cashea_depositos,
+//   con las partes que cubre) y anota como "Comisión de Cashea" en Contabilidad lo que tocaba − lo que llegó.
 // - La parte financiada de un pedido cancelado no se cuenta como deuda (se muestra con su etiqueta).
 // Sin tablas de los programadores tocadas: en pagos solo columnas nuevas (cashea_parte, cashea_cuotas,
 // cashea_orden). Toda consulta a cashea_depositos debe filtrar borrado_en IS NULL.
@@ -53,6 +51,7 @@ function asegurarCashea() {
         borrado_por TEXT
       )`;
       await sql`CREATE INDEX IF NOT EXISTS cashea_depositos_semana_idx ON cashea_depositos (semana)`;
+      await sql`ALTER TABLE cashea_depositos ADD COLUMN IF NOT EXISTS partes JSONB`; // ['pagoId:parte', ...]
       await contab.asegurarContabilidad(sql);
     })().catch((err) => {
       asegurado = null; // se vuelve a intentar la próxima vez
@@ -203,34 +202,74 @@ async function registrarPagoCashea(pedidoId, datos, usuario) {
 }
 
 // ---------------------------------------------------------------------------
-// Por cobrar a Cashea, por semana
+// Por cobrar a Cashea, por partes (modelo Express, condiciones de Cashea 2026-12):
+// - 3 cuotas: Cashea adelanta todo lo financiado en el depósito de la semana de la venta.
+// - 6 cuotas: el primer adelanto es de 3 cuotas (la mitad) y el resto llega 42 días después (3 cuotas).
+// Cada parte se cobra en la semana (lunes a domingo) que le toca; Cashea deposita mar/mié de la semana siguiente.
+// "Debería llegar ≈" usa las tarifas (servicio 5 % de la venta + adelanto 4 % de lo financiado, en la 1.ª parte);
+// es solo referencia: la comisión que se anota es lo que tocaba − lo que llegó de verdad.
 // ---------------------------------------------------------------------------
+const DIAS_SEGUNDA_PARTE = 42;
+const TARIFAS = { servicio_pct: 5, adelanto_pct: 4 };
+
 function semanaTexto(lunes) {
   const fmt = (f) => new Date(`${f}T12:00:00Z`).toLocaleDateString('es-VE', { day: 'numeric', month: 'short', timeZone: 'UTC' }).replace('.', '');
   const domingo = contab.sumarDias(lunes, 6);
   return `${fmt(lunes)} al ${fmt(domingo)}`;
 }
 
-async function porCobrar() {
+/** Miércoles de la semana siguiente: el último día en que Cashea suele depositar lo de esa semana. */
+const llegaHasta = (lunes) => contab.sumarDias(lunes, 9);
+
+async function tarifas() {
+  const r = await sql`SELECT valor FROM contab_config WHERE clave = 'cashea'`;
+  const t = r[0]?.valor?.tarifas || {};
+  return {
+    servicio_pct: Number.isFinite(Number(t.servicio_pct)) ? Number(t.servicio_pct) : TARIFAS.servicio_pct,
+    adelanto_pct: Number.isFinite(Number(t.adelanto_pct)) ? Number(t.adelanto_pct) : TARIFAS.adelanto_pct,
+  };
+}
+
+/** Divide la parte financiada de un pedido en las partes que deposita Cashea. */
+function partesDe(p, tar) {
+  const financiado = dinero(p.monto);
+  const cuotas = Number(p.cashea_cuotas) || 3;
+  const venta = dinero(financiado + num(p.inicial_usd));
+  const comisionEstimada = dinero((venta * tar.servicio_pct) / 100 + (financiado * tar.adelanto_pct) / 100);
+  const semana1 = contab.lunesDe(p.dia);
+  if (cuotas === 6) {
+    const uno = dinero(financiado / 2);
+    const dos = dinero(financiado - uno);
+    return [
+      { parte: 1, de: 2, semana: semana1, monto: uno, esperado: dinero(Math.max(0, uno - comisionEstimada)) },
+      { parte: 2, de: 2, semana: contab.lunesDe(contab.sumarDias(p.dia, DIAS_SEGUNDA_PARTE)), monto: dos, esperado: dos },
+    ];
+  }
+  return [{ parte: 1, de: 1, semana: semana1, monto: financiado, esperado: dinero(Math.max(0, financiado - comisionEstimada)) }];
+}
+
+const clave = (pagoId, parte) => `${pagoId}:${parte}`;
+
+/** Todas las partes (con su estado) y los depósitos guardados. */
+async function cargarPartes(pedidoId = null) {
   await asegurarCashea();
-  const hoy = contab.hoy();
-  const lunesHoy = contab.lunesDe(hoy);
+  const tar = await tarifas();
   const [pagos, depositos] = await Promise.all([
     sql.query(`
       SELECT p.id, p.pedido_venta_id, p.monto, p.cashea_cuotas, p.cashea_orden,
         to_char((p.fecha AT TIME ZONE 'UTC' AT TIME ZONE '${ZONA}')::date, 'YYYY-MM-DD') AS dia,
         pv.nombre_cliente, pv.estado, pv.tasa_cambio_monto,
-        (SELECT json_agg(json_build_object('monto', i.monto, 'moneda', b.moneda))
+        (SELECT json_agg(json_build_object('monto', i.monto, 'moneda', b.moneda, 'tasa', i.tasa))
            FROM pagos i LEFT JOIN bancos b ON b.id = i.banco_id
           WHERE i.pedido_venta_id = p.pedido_venta_id AND i.cashea_parte = 'inicial') AS iniciales
       FROM pagos p
       LEFT JOIN pedidos_venta pv ON pv.id = p.pedido_venta_id
-      WHERE p.cashea_parte = 'financiado'
-      ORDER BY p.fecha DESC, p.id DESC`),
+      WHERE p.cashea_parte = 'financiado' AND ($1::int IS NULL OR p.pedido_venta_id = $1::int)
+      ORDER BY p.fecha DESC, p.id DESC`, [pedidoId]),
     sql.query(`
       SELECT d.id, to_char(d.semana, 'YYYY-MM-DD') AS semana, to_char(d.fecha, 'YYYY-MM-DD') AS fecha,
         d.banco_id, b.nombre AS banco, b.moneda, d.monto, d.tasa, d.monto_usd, d.comision_usd, d.referencia, d.usuario,
-        u.nombre AS usuario_nombre
+        d.partes, u.nombre AS usuario_nombre
       FROM cashea_depositos d
       LEFT JOIN bancos b ON b.id = d.banco_id
       LEFT JOIN usuarios u ON LOWER(u.email) = LOWER(d.usuario)
@@ -238,37 +277,62 @@ async function porCobrar() {
       ORDER BY d.fecha DESC, d.id DESC`),
   ]);
 
+  // Qué depósito cobró cada parte
+  const cobradaPor = new Map();
+  for (const d of depositos) {
+    for (const k of Array.isArray(d.partes) ? d.partes : []) {
+      if (!cobradaPor.has(String(k))) cobradaPor.set(String(k), { deposito_id: d.id, fecha: d.fecha });
+    }
+  }
+
+  const partes = [];
+  for (const p of pagos) {
+    const iniciales = Array.isArray(p.iniciales) ? p.iniciales : [];
+    const ini = {};
+    let inicialUsd = 0;
+    for (const i of iniciales) {
+      const m = monedaDe(i.moneda);
+      ini[m] = (ini[m] || 0) + num(i.monto);
+      inicialUsd += pagoEnUsd(i.monto, i.moneda, i.tasa, p.tasa_cambio_monto);
+    }
+    const cancelado = String(p.estado || '').trim().toLowerCase().startsWith('cancel');
+    for (const t of partesDe({ ...p, inicial_usd: inicialUsd }, tar)) {
+      const k = clave(p.id, t.parte);
+      const cobro = cobradaPor.get(k) || null;
+      partes.push({
+        clave: k,
+        pago_id: p.id,
+        pedido_id: p.pedido_venta_id,
+        cliente: p.nombre_cliente || null,
+        dia: p.dia,
+        cuotas: p.cashea_cuotas == null ? null : Number(p.cashea_cuotas),
+        orden: p.cashea_orden || null,
+        financiado: dinero(p.monto),
+        inicial: Object.entries(ini).map(([moneda, monto]) => ({ moneda, monto: dinero(monto) })),
+        cancelado,
+        ...t,
+        llega_hasta: llegaHasta(t.semana),
+        cobrada: cobro ? cobro.fecha : null,
+        deposito_id: cobro ? cobro.deposito_id : null,
+      });
+    }
+  }
+  return { partes, depositos, tarifas: tar };
+}
+
+async function porCobrar() {
+  const { partes, depositos, tarifas: tar } = await cargarPartes();
+  const hoy = contab.hoy();
+  const lunesHoy = contab.lunesDe(hoy);
+
   const semanas = new Map();
   const semana = (lunes) => {
-    if (!semanas.has(lunes)) semanas.set(lunes, { semana: lunes, texto: semanaTexto(lunes), pedidos: [], depositos: [], debia: 0, cancelados: 0 });
+    if (!semanas.has(lunes)) semanas.set(lunes, { semana: lunes, partes: [], depositos: [] });
     return semanas.get(lunes);
   };
-  for (const p of pagos) {
-    const s = semana(contab.lunesDe(p.dia));
-    const cancelado = String(p.estado || '').trim().toLowerCase().startsWith('cancel');
-    const iniciales = Array.isArray(p.iniciales) ? p.iniciales : [];
-    const ini = iniciales.reduce((acc, i) => {
-      const m = monedaDe(i.moneda);
-      acc[m] = (acc[m] || 0) + num(i.monto);
-      return acc;
-    }, {});
-    s.pedidos.push({
-      pago_id: p.id,
-      pedido_id: p.pedido_venta_id,
-      cliente: p.nombre_cliente || null,
-      dia: p.dia,
-      cuotas: p.cashea_cuotas == null ? null : Number(p.cashea_cuotas),
-      orden: p.cashea_orden || null,
-      monto: dinero(p.monto),
-      inicial: Object.entries(ini).map(([moneda, monto]) => ({ moneda, monto: dinero(monto) })),
-      cancelado,
-    });
-    if (cancelado) s.cancelados += 1;
-    else s.debia += num(p.monto);
-  }
+  for (const t of partes) semana(t.semana).partes.push(t);
   for (const d of depositos) {
-    const s = semana(d.semana);
-    s.depositos.push({
+    semana(d.semana).depositos.push({
       id: d.id,
       fecha: d.fecha,
       banco_id: d.banco_id,
@@ -279,27 +343,38 @@ async function porCobrar() {
       monto_usd: dinero(d.monto_usd),
       comision_usd: dinero(d.comision_usd),
       referencia: d.referencia || '',
+      partes: Array.isArray(d.partes) ? d.partes.length : 0,
       registro: d.usuario ? (d.usuario_nombre || d.usuario) : null,
     });
   }
 
   const mes = hoy.slice(0, 7);
-  let debe = 0;
+  let vencido = 0;
+  let porLlegar = 0;
+  let proxima = null;
   let depositadoMes = 0;
   let comisionMes = 0;
   let debiaMes = 0;
   const lista = [...semanas.values()].map((s) => {
-    const llego = dinero(s.depositos.reduce((a, d) => a + d.monto_usd, 0));
-    const comision = dinero(s.depositos.reduce((a, d) => a + d.comision_usd, 0));
-    const debia = dinero(s.debia);
-    const pendiente = dinero(Math.max(0, debia - llego - comision));
-    const lunesSig = contab.sumarDias(s.semana, 7);
+    const activas = s.partes.filter((t) => !t.cancelado);
+    const pendientes = activas.filter((t) => !t.cobrada);
+    const debia = dinero(activas.reduce((a, t) => a + t.monto, 0));
+    const pendiente = dinero(pendientes.reduce((a, t) => a + t.monto, 0));
+    const esperado = dinero(pendientes.reduce((a, t) => a + t.esperado, 0));
+    const cobradas = activas.filter((t) => t.cobrada);
     let estado;
-    if (s.semana >= lunesHoy) estado = 'curso';
-    else if (pendiente <= 0.009) estado = s.depositos.length ? 'cobrada' : 'sin_deuda';
-    else if (s.depositos.length) estado = 'parcial';
-    else estado = hoy > contab.sumarDias(lunesSig, 2) ? 'tarde' : 'esperando';
-    if (estado !== 'sin_deuda') debe += pendiente;
+    if (pendiente > 0.009 && s.semana > lunesHoy) estado = 'proxima';
+    else if (pendiente > 0.009 && s.semana === lunesHoy) estado = 'curso';
+    else if (pendiente <= 0.009) estado = cobradas.length || s.depositos.length ? 'cobrada' : 'sin_deuda';
+    else if (cobradas.length) estado = 'parcial';
+    else estado = hoy > llegaHasta(s.semana) ? 'tarde' : 'esperando';
+    if (estado === 'proxima' || estado === 'curso') {
+      porLlegar += pendiente;
+      const f = llegaHasta(s.semana);
+      if (!proxima || f < proxima) proxima = f;
+    } else if (estado !== 'sin_deuda') {
+      vencido += pendiente;
+    }
     for (const d of s.depositos) {
       if (d.fecha.slice(0, 7) === mes) {
         depositadoMes += d.monto_usd;
@@ -307,31 +382,37 @@ async function porCobrar() {
         debiaMes += d.monto_usd + d.comision_usd;
       }
     }
+    const fechasCobro = cobradas.map((t) => t.cobrada).sort();
     return {
       semana: s.semana,
       hasta: contab.sumarDias(s.semana, 6),
-      texto: s.texto,
+      texto: semanaTexto(s.semana),
       estado,
-      // Cashea deposita martes o miércoles de la semana siguiente
-      llega: { martes: contab.sumarDias(lunesSig, 1), miercoles: contab.sumarDias(lunesSig, 2) },
+      llega: { martes: contab.sumarDias(s.semana, 8), miercoles: llegaHasta(s.semana) },
       debia,
-      llego,
-      comision,
       pendiente,
-      pedidos_cantidad: s.pedidos.filter((p) => !p.cancelado).length,
-      cancelados: s.cancelados,
-      pedidos: s.pedidos,
+      esperado,
+      llego: dinero(s.depositos.reduce((a, d) => a + d.monto_usd, 0)),
+      comision: dinero(s.depositos.reduce((a, d) => a + d.comision_usd, 0)),
+      cobrada_el: fechasCobro.length ? fechasCobro[fechasCobro.length - 1] : null,
+      pedidos_cantidad: new Set(activas.map((t) => t.pedido_id)).size,
+      cancelados: new Set(s.partes.filter((t) => t.cancelado).map((t) => t.pedido_id)).size,
+      segundas: activas.filter((t) => t.parte === 2).length,
+      partes: s.partes.sort((a, b) => (a.dia < b.dia ? 1 : a.dia > b.dia ? -1 : b.pago_id - a.pago_id)),
       depositos: s.depositos,
     };
   }).sort((a, b) => (a.semana < b.semana ? 1 : -1));
 
-  const conDeuda = lista.filter((s) => s.pendiente > 0.009 && s.estado !== 'curso').length;
   return {
     hoy,
+    tarifas: tar,
     resumen: {
-      debe: dinero(debe),
-      semanas_sin_depositar: conDeuda,
-      pedidos_por_cobrar: lista.filter((s) => s.pendiente > 0.009).reduce((a, s) => a + s.pedidos_cantidad, 0),
+      debe: dinero(vencido + porLlegar),
+      vencido: dinero(vencido),
+      por_llegar: dinero(porLlegar),
+      proxima_llegada: proxima,
+      semanas_sin_depositar: lista.filter((s) => ['esperando', 'tarde', 'parcial'].includes(s.estado)).length,
+      pedidos_por_cobrar: new Set(partes.filter((t) => !t.cancelado && !t.cobrada).map((t) => t.pedido_id)).size,
       depositado_mes: dinero(depositadoMes),
       comision_mes: dinero(comisionMes),
       comision_mes_pct: debiaMes > 0 ? Math.round((comisionMes / debiaMes) * 1000) / 10 : null,
@@ -340,12 +421,35 @@ async function porCobrar() {
   };
 }
 
+/** Las partes de Cashea de un pedido (para verlas en su ventana). */
+async function casheaDePedido(pedidoId) {
+  const id = Number(pedidoId);
+  if (!Number.isInteger(id) || id <= 0) throw error(400, 'Pedido inválido');
+  const { partes } = await cargarPartes(id);
+  const hoy = contab.hoy();
+  return partes
+    .sort((a, b) => a.pago_id - b.pago_id || a.parte - b.parte)
+    .map((t) => ({
+      parte: t.parte,
+      de: t.de,
+      cuotas: t.cuotas,
+      orden: t.orden,
+      monto: t.monto,
+      semana: t.semana,
+      llega_hasta: t.llega_hasta,
+      cobrada: t.cobrada,
+      cancelado: t.cancelado,
+      estado: t.cancelado ? 'cancelado' : t.cobrada ? 'cobrada' : hoy > t.llega_hasta ? 'atrasada' : 'por_llegar',
+    }));
+}
+
 // ---------------------------------------------------------------------------
 // Depósitos
 // ---------------------------------------------------------------------------
 /**
- * datos: { semana (lunes AAAA-MM-DD), fecha, banco_id, monto, tasa, comision_usd, referencia }
+ * datos: { semana (lunes AAAA-MM-DD), fecha, banco_id, monto, tasa, referencia, partes: ['pagoId:parte', ...] }
  * monto en la moneda del banco (Bs en Provincial); en Bs hace falta la tasa que usó Cashea.
+ * Sin partes: todas las que faltan de esa semana. Comisión = lo que tocaba de esas partes − lo que llegó.
  */
 async function registrarDeposito(datos, usuario, usuarioId) {
   await asegurarCashea();
@@ -366,14 +470,20 @@ async function registrarDeposito(datos, usuario, usuarioId) {
   const tasa = num(d.tasa);
   if (enBs && !(tasa > 0)) throw error(400, 'Escribe la tasa que usó Cashea');
   const montoUsd = dinero(enBs ? monto / tasa : monto);
-  const comision = dinero(d.comision_usd);
-  if (comision < 0) throw error(400, 'La comisión no puede ser negativa');
 
-  const datosSemana = (await porCobrar()).semanas.find((s) => s.semana === semana);
-  if (!datosSemana || !(datosSemana.pendiente > 0.009)) throw error(400, 'Esa semana no tiene nada por cobrar');
-  if (montoUsd + comision > datosSemana.pendiente + 0.05) {
-    throw error(400, `Lo que llegó más la comisión ($${(montoUsd + comision).toFixed(2)}) pasa lo que se debe de esa semana ($${datosSemana.pendiente.toFixed(2)})`);
+  const { partes } = await cargarPartes();
+  const libres = new Map(partes.filter((t) => !t.cancelado && !t.cobrada).map((t) => [t.clave, t]));
+  const pedidas = Array.isArray(d.partes) && d.partes.length
+    ? [...new Set(d.partes.map(String))]
+    : partes.filter((t) => t.semana === semana && libres.has(t.clave)).map((t) => t.clave);
+  if (!pedidas.length) throw error(400, 'Esa semana no tiene nada por cobrar');
+  const incluidas = pedidas.map((k) => libres.get(k));
+  if (incluidas.some((t) => !t)) throw error(400, 'Alguna parte ya está cobrada o su pedido se canceló. Recarga la pantalla.');
+  const tocaba = dinero(incluidas.reduce((a, t) => a + t.monto, 0));
+  if (montoUsd > tocaba + 0.05) {
+    throw error(400, `Llegó $${montoUsd.toFixed(2)} y lo que tocaba de las partes elegidas es $${tocaba.toFixed(2)}. Marca también las partes que vinieron en este depósito.`);
   }
+  const comision = dinero(Math.max(0, tocaba - montoUsd));
   const mes = fecha.slice(0, 7);
   if (comision > 0 && (await contab.mesCerrado(sql, mes))) {
     throw error(400, `El mes ${mes} está cerrado en Contabilidad. Reábrelo para anotar la comisión.`);
@@ -384,17 +494,17 @@ async function registrarDeposito(datos, usuario, usuarioId) {
     const cuentaContab = /provincial/i.test(banco.nombre || '') ? 'provincial' : /bancamiga/i.test(banco.nombre || '') ? 'bancamiga' : null;
     const g = await sql`INSERT INTO contab_gastos
       (mes, fecha, clase, categoria, descripcion, estado, monto, moneda, tasa, monto_usd, cuenta, nota, creado_por, actualizado_por)
-      VALUES (${mes}, ${fecha}, 'otro', 'cashea', ${`Comisión de Cashea · semana ${datosSemana.texto}`}, 'pagado', ${comision}, 'USD', NULL,
-        ${comision}, ${cuentaContab}, 'Se anota sola al marcar "Llegó el depósito" en Pagos', ${usuarioId || null}, ${usuarioId || null})
+      VALUES (${mes}, ${fecha}, 'otro', 'cashea', ${`Comisión de Cashea · semana ${semanaTexto(semana)}`}, 'pagado', ${comision}, 'USD', NULL,
+        ${comision}, ${cuentaContab}, 'Se anota sola al marcar "Llegó el depósito" en Pagos (lo que tocaba − lo que llegó)', ${usuarioId || null}, ${usuarioId || null})
       RETURNING id`;
     gastoId = g[0].id;
   }
   const r = await sql`INSERT INTO cashea_depositos
-    (semana, fecha, banco_id, monto, tasa, monto_usd, comision_usd, referencia, gasto_id, usuario)
+    (semana, fecha, banco_id, monto, tasa, monto_usd, comision_usd, referencia, gasto_id, usuario, partes)
     VALUES (${semana}, ${fecha}, ${banco.id}, ${dinero(monto)}, ${enBs ? tasa : null}, ${montoUsd}, ${comision},
-      ${String(d.referencia || '').trim().slice(0, 120) || null}, ${gastoId}, ${usuario || null})
+      ${String(d.referencia || '').trim().slice(0, 120) || null}, ${gastoId}, ${usuario || null}, ${JSON.stringify(pedidas)})
     RETURNING *`;
-  return r[0];
+  return { ...r[0], tocaba };
 }
 
 /** Deshacer un depósito: queda guardado como borrado y su comisión sale de Contabilidad. */
@@ -434,6 +544,8 @@ module.exports = {
   totalPedidoUsd,
   registrarPagoCashea,
   porCobrar,
+  casheaDePedido,
+  tarifas,
   registrarDeposito,
   borrarDeposito,
   depositosEnPeriodo,

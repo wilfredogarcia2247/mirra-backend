@@ -2495,6 +2495,9 @@ router.get('/:id/pagos', async (req, res) => {
         fecha: r.fecha,
         tasa: r.tasa,
         tasa_simbolo: r.tasa_simbolo,
+        cashea_parte: r.cashea_parte || null,
+        cashea_cuotas: r.cashea_cuotas ?? null,
+        cashea_orden: r.cashea_orden || null,
         banco: r.banco_id
           ? {
             id: r.banco_id,

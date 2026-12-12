@@ -39,6 +39,17 @@ router.get('/cashea/cuenta', async (req, res) => {
   }
 });
 
+// Partes de Cashea de un pedido (cobrada / llega ≈ fecha), para verlas en su ventana; lectura para el personal
+router.get('/cashea/pedido/:id', async (req, res) => {
+  try {
+    res.json(await cashea.casheaDePedido(req.params.id));
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message });
+    console.error('Error leyendo Cashea del pedido:', err);
+    res.status(500).json({ error: 'Error leyendo Cashea del pedido' });
+  }
+});
+
 // "Llegó el depósito" y deshacerlo: anotan o quitan la comisión en Contabilidad, por eso solo con ese permiso
 router.post('/cashea/depositos', requierePermiso('contabilidad'), async (req, res) => {
   try {
@@ -95,6 +106,9 @@ router.get('/', async (req, res) => {
       fecha: r.fecha,
       tasa: r.tasa,
       tasa_simbolo: r.tasa_simbolo,
+      cashea_parte: r.cashea_parte || null,
+      cashea_cuotas: r.cashea_cuotas ?? null,
+      cashea_orden: r.cashea_orden || null,
       banco: r.banco_id ? { id: r.banco_id, nombre: r.banco_nombre, moneda: r.banco_moneda } : null,
       forma_pago: r.forma_pago_id
         ? { id: r.forma_pago_id, nombre: r.forma_nombre, detalles: r.forma_detalles }
