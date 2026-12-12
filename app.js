@@ -187,7 +187,7 @@ app.use('/api/users', authMiddleware, require('./routes/users'));
 app.use('/api/formulas', authMiddleware, cambiosConPermiso(['formulas']), ocultarCostos(), require('./routes/formulas'));
 app.use('/api/ordenes-produccion', authMiddleware, cambiosConPermiso(['pedidos']), ocultarCostos(), require('./routes/ordenesProduccion'));
 app.use('/api/inventario', authMiddleware, cambiosConPermiso(['productos', 'almacenes']), ocultarCostos(), require('./routes/inventario'));
-app.use('/api/pedidos-venta', authMiddleware, cambiosConPermiso(['pedidos'], (req) => (/^\/\d+\/pagos\/?$/.test(req.path) ? ['pagos'] : [])), ocultarCostos({ excepto: SIN_TOCAR_REPORTES }), require('./routes/pedidosVenta'));
+app.use('/api/pedidos-venta', authMiddleware, cambiosConPermiso(['pedidos'], (req) => (/^\/\d+\/(pagos|pago-cashea)\/?$/.test(req.path) ? ['pagos'] : [])), ocultarCostos({ excepto: SIN_TOCAR_REPORTES }), require('./routes/pedidosVenta'));
 app.use('/api/bancos', authMiddleware, cambiosConPermiso(['bancos']), require('./routes/bancos'));
 app.use('/api/formas-pago', authMiddleware, cambiosConPermiso(['bancos']), require('./routes/formasPago'));
 app.use('/api/pagos', authMiddleware, cambiosConPermiso(['pedidos', 'pagos']), require('./routes/pagos'));

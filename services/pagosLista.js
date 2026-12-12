@@ -36,10 +36,13 @@ async function listarPagos({ desde, hasta, bancoId = null }) {
     throw e;
   }
   await asegurarUsuarioPagos();
+  // Columnas de Cashea (cashea_parte, cuotas, orden); require aquí para no cruzar los dos archivos al cargar
+  const cashea = require('./cashea');
+  await cashea.asegurarCashea();
   const banco = Number.isInteger(Number(bancoId)) && Number(bancoId) > 0 ? Number(bancoId) : null;
   // La fecha de pagos se guarda con NOW() (hora UTC sin zona): se pasa a hora de Venezuela
   const filas = await sql.query(`
-    SELECT p.id, p.pedido_venta_id, p.monto, p.referencia, p.tasa, p.usuario,
+    SELECT p.id, p.pedido_venta_id, p.monto, p.referencia, p.tasa, p.usuario, p.cashea_parte, p.cashea_cuotas, p.cashea_orden,
            to_char(p.fecha AT TIME ZONE 'UTC' AT TIME ZONE '${ZONA}', 'YYYY-MM-DD"T"HH24:MI:SS') AS fecha,
            p.banco_id, b.nombre AS banco_nombre, b.moneda AS banco_moneda,
            p.forma_pago_id, f.nombre AS forma_nombre,
@@ -55,7 +58,7 @@ async function listarPagos({ desde, hasta, bancoId = null }) {
     ORDER BY p.fecha DESC, p.id DESC
     LIMIT 5000`, [desde, hasta, banco]);
 
-  return (filas || []).map((r) => {
+  const pagos = (filas || []).map((r) => {
     const moneda = monedaDe(r.banco_moneda);
     const monto = Number(r.monto) || 0;
     const tasaPago = Number(r.tasa);
@@ -80,8 +83,41 @@ async function listarPagos({ desde, hasta, bancoId = null }) {
       tasa,
       usd,
       registro: r.usuario ? (r.usuario_nombre || r.usuario) : null,
+      // Cashea: 'inicial' (entró al banco) o 'financiado' (lo paga Cashea: va en "Por cobrar a Cashea", no en los bancos)
+      cashea: r.cashea_parte || null,
+      cashea_cuotas: r.cashea_cuotas == null ? null : Number(r.cashea_cuotas),
+      cashea_orden: r.cashea_orden || null,
     };
   });
+
+  // Depósitos de Cashea: aparecen en su banco solo cuando se marcó "Llegó el depósito". No son venta.
+  const depositos = await cashea.depositosEnPeriodo(desde, hasta, banco);
+  for (const d of depositos) {
+    const moneda = monedaDe(d.moneda);
+    pagos.push({
+      id: `deposito-${d.id}`,
+      deposito_id: d.id,
+      tipo: 'deposito_cashea',
+      fecha: `${d.fecha}T${d.hora || '00:00:00'}`,
+      pedido_id: null,
+      cliente: `Depósito de Cashea · semana ${cashea.semanaTexto(d.semana)}`,
+      pedido_estado: null,
+      banco_id: d.banco_id,
+      banco: d.banco || 'Sin banco',
+      moneda,
+      forma: 'Depósito de Cashea',
+      referencia: d.referencia || '',
+      monto: Number(d.monto) || 0,
+      tasa: d.tasa == null ? null : Number(d.tasa),
+      usd: Number(d.monto_usd) || 0,
+      registro: d.usuario ? (d.usuario_nombre || d.usuario) : null,
+      cashea: null,
+      cashea_cuotas: null,
+      cashea_orden: null,
+    });
+  }
+  pagos.sort((a, b) => (a.fecha < b.fecha ? 1 : a.fecha > b.fecha ? -1 : 0));
+  return pagos;
 }
 
 module.exports = { asegurarUsuarioPagos, listarPagos, monedaDe };

@@ -38,6 +38,7 @@ const {
 } = require('../services/descuentoMayor');
 const { usuarioActual } = require('../services/movimientosInventario');
 const { asegurarUsuarioPagos } = require('../services/pagosLista');
+const cashea = require('../services/cashea');
 
 const SLOW_QUERY_MS = Number(process.env.SLOW_QUERY_MS || 700);
 const PROFILE_QUERIES = String(process.env.PROFILE_QUERIES || 'true').toLowerCase() !== 'false';
@@ -1939,6 +1940,22 @@ router.post('/:id/pagos', async (req, res) => {
   } catch (err) {
     console.error('Error registrando pago adicional:', err);
     return res.status(500).json({ error: 'Error registrando pago' });
+  }
+});
+
+// POST /api/pedidos-venta/:id/pago-cashea -> pago con Cashea: la inicial (en su banco) y la parte que
+// financia Cashea (la calcula el servidor: total − lo ya pagado − inicial). No completa el pedido: el panel
+// lo completa después por el camino de siempre. Body: { inicial: { banco_id, forma_pago_id, monto, referencia,
+// fecha_transaccion }, cuotas: 3|6, orden }
+router.post('/:id/pago-cashea', async (req, res) => {
+  try {
+    const r = await cashea.registrarPagoCashea(req.params.id, req.body, usuarioActual());
+    await snapshotPaidOrderCommission(Number(req.params.id), sql).catch(() => {});
+    return res.status(201).json({ ok: true, ...r });
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message });
+    console.error('Error registrando pago con Cashea:', err);
+    return res.status(500).json({ error: 'Error registrando el pago con Cashea' });
   }
 });
 
