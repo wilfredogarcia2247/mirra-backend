@@ -37,7 +37,7 @@ const {
   obtenerConfigDescuentoMayor,
 } = require('../services/descuentoMayor');
 const { usuarioActual } = require('../services/movimientosInventario');
-const { asegurarUsuarioPagos } = require('../services/pagosLista');
+const { asegurarUsuarioPagos, monedaDe } = require('../services/pagosLista');
 const cashea = require('../services/cashea');
 
 const SLOW_QUERY_MS = Number(process.env.SLOW_QUERY_MS || 700);
@@ -2475,8 +2475,10 @@ router.get('/:id/pagos', async (req, res) => {
     // Seleccionar pagos asociados con detalles de banco y forma de pago
     const rows = await sql`
       SELECT p.*, b.nombre AS banco_nombre, b.moneda AS banco_moneda,
-             f.nombre AS forma_nombre, bf.detalles AS forma_detalles
+             f.nombre AS forma_nombre, bf.detalles AS forma_detalles, pv.tasa_cambio_monto AS pedido_tasa,
+             to_char(COALESCE(p.fecha_transaccion, p.fecha) AT TIME ZONE 'UTC' AT TIME ZONE 'America/Caracas', 'YYYY-MM-DD"T"HH24:MI:SS') AS fecha_ve
       FROM pagos p
+      LEFT JOIN pedidos_venta pv ON pv.id = p.pedido_venta_id
       LEFT JOIN bancos b ON b.id = p.banco_id
       LEFT JOIN formas_pago f ON f.id = p.forma_pago_id
       LEFT JOIN banco_formas_pago bf ON bf.banco_id = p.banco_id AND bf.forma_pago_id = p.forma_pago_id
@@ -2484,7 +2486,14 @@ router.get('/:id/pagos', async (req, res) => {
       ORDER BY p.fecha DESC
     `;
     const enriched = (rows || []).map((r) => {
+      // Para mostrar: moneda clara, equivalente en $ (null si no se puede saber) y hora de Venezuela.
+      // Las fechas se guardan en UTC sin zona; leerlas directo las corre 4 horas más.
+      const moneda = monedaDe(r.banco_moneda || r.tasa_simbolo);
+      const equivale = ['Bs', '$', 'USDT'].includes(moneda) ? cashea.pagoEnUsd(r.monto, moneda, r.tasa, r.pedido_tasa) : 0;
       return {
+        moneda,
+        monto_usd: equivale > 0 ? Math.round(equivale * 100) / 100 : null,
+        fecha_ve: r.fecha_ve,
         id: r.id,
         pedido_venta_id: r.pedido_venta_id,
         forma_pago_id: r.forma_pago_id,
