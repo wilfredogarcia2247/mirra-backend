@@ -678,11 +678,10 @@
   "id": 355,
   "numero": "54",
   "nombre_producto": "54. HERRERA CAROLINA HERRERA HM",
-  "nombre_mirra": "Hierba Dulce",
-  "color_liquido": "ambar",
+  "nombre_mirra": "Romero y Tabaco",
+  "color_liquido": "ambar-claro",
   "fotos": {
-   "huele": "huele/355.webp",
-   "inspirado": "inspirado/marmol-negro-ambar.webp",
+   "inspirado": "inspirado/marmol-negro-ambar-claro.webp",
    "estilo": "estilo/el-noche-1.webp"
   }
  },
