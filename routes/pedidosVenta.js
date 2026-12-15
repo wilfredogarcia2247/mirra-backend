@@ -39,7 +39,7 @@ const {
 const { usuarioActual } = require('../services/movimientosInventario');
 const { asegurarUsuarioPagos, monedaDe } = require('../services/pagosLista');
 const cashea = require('../services/cashea');
-const { producirOrden, crearOrdenesFaltantes } = require('../services/producirOrden');
+const { producirOrden, crearOrdenesFaltantes, crearOrdenDeLinea } = require('../services/producirOrden');
 const { vigilarApartado } = require('../services/esenciaApartada');
 
 // Pedidos que se están cobrando en este momento: si recargan la página y vuelven a cobrar mientras el primer
@@ -1785,7 +1785,7 @@ async function completarPedidoTransaccional(pedidoId, options) {
 }
 
 // POST /api/pedidos-venta/:id/completar (usa helper transaccional)
-router.post('/:id/completar', async (req, res) => {
+router.post('/:id/completar', cobrar(async (req, res) => {
   const pedidoId = Number(req.params.id);
 
   console.log('--- PETICIÓN DE DESCARGO (PEDIDO VENTA) ---');
@@ -1820,10 +1820,10 @@ router.post('/:id/completar', async (req, res) => {
     console.error(err);
     return res.status(500).json({ error: err.message });
   }
-});
+}));
 
 // POST /api/pedidos-venta/:id/finalizar -> endpoint explícito para completar y registrar pago
-router.post('/:id/finalizar', async (req, res) => {
+router.post('/:id/finalizar', cobrar(async (req, res) => {
   const pedidoId = Number(req.params.id);
 
   console.log('--- PETICIÓN DE FINALIZAR Y DESCARGAR ---');
@@ -1858,7 +1858,7 @@ router.post('/:id/finalizar', async (req, res) => {
     console.error(err);
     return res.status(500).json({ error: err.message });
   }
-});
+}));
 
 // POST /api/pedidos-venta/:id/pagos -> registrar pago adicional sin cambiar estado del pedido
 router.post('/:id/pagos', async (req, res) => {
@@ -3070,58 +3070,28 @@ router.post('/:id/reactivar', async (req, res) => {
 
 // Crear orden de producción asociada a una línea de pedido
 // POST /api/pedidos-venta/:pedidoId/lineas/:lineaId/ordenes-produccion
+// Si la línea ya tiene su orden, devuelve esa misma: un doble toque no produce dos veces (2026-12-15).
 router.post('/:pedidoId/lineas/:lineaId/ordenes-produccion', async (req, res) => {
   const pedidoId = Number(req.params.pedidoId);
   const lineaId = Number(req.params.lineaId);
   if (isNaN(pedidoId) || isNaN(lineaId)) return res.status(400).json({ error: 'ID inválido' });
   try {
-    await sql`BEGIN`;
-    // Bloquear pedido y línea
-    const pedidoRows = await sql`SELECT * FROM pedidos_venta WHERE id = ${pedidoId} FOR UPDATE`;
-    if (!pedidoRows || pedidoRows.length === 0) {
-      await sql`ROLLBACK`;
-      return res.status(404).json({ error: 'Pedido no encontrado' });
-    }
-    const lineaRows = await sql`SELECT * FROM pedido_venta_productos WHERE id = ${lineaId} AND pedido_venta_id = ${pedidoId} FOR UPDATE`;
-    if (!lineaRows || lineaRows.length === 0) {
-      await sql`ROLLBACK`;
-      return res.status(404).json({ error: 'Línea de pedido no encontrada' });
-    }
+    const [pedidoRows, lineaRows] = await Promise.all([
+      sql`SELECT id FROM pedidos_venta WHERE id = ${pedidoId}`,
+      sql`SELECT * FROM pedido_venta_productos WHERE id = ${lineaId} AND pedido_venta_id = ${pedidoId}`,
+    ]);
+    if (!pedidoRows.length) return res.status(404).json({ error: 'Pedido no encontrado' });
     const linea = lineaRows[0];
-    if (!linea.formula_id) {
-      await sql`ROLLBACK`;
-      return res.status(400).json({ error: 'La línea no tiene formula_id asociada' });
-    }
+    if (!linea) return res.status(404).json({ error: 'Línea de pedido no encontrada' });
+    if (!linea.formula_id) return res.status(400).json({ error: 'La línea no tiene formula_id asociada' });
 
-    // Crear orden de producción usando la fórmula y la cantidad de la línea
-    const cantidad = Number(req.body.cantidad != null ? req.body.cantidad : linea.cantidad);
-    if (isNaN(cantidad) || cantidad <= 0) {
-      await sql`ROLLBACK`;
-      return res.status(400).json({ error: 'Cantidad inválida para la orden' });
-    }
+    const cantidad = Number(req.body?.cantidad != null ? req.body.cantidad : linea.cantidad);
+    if (isNaN(cantidad) || cantidad <= 0) return res.status(400).json({ error: 'Cantidad inválida para la orden' });
 
-    // Insertar orden con pedido_venta_id para permitir filtrado eficiente
-    const ordenInserted = await sql`
-      INSERT INTO ordenes_produccion (producto_terminado_id, cantidad, formula_id, estado, fecha, pedido_venta_id)
-      VALUES (${linea.producto_id}, ${cantidad}, ${linea.formula_id}, ${'Pendiente'}, NOW(), ${pedidoId}) RETURNING *
-    `;
-    const orden = ordenInserted && ordenInserted[0] ? ordenInserted[0] : null;
-    if (!orden) {
-      await sql`ROLLBACK`;
-      return res.status(500).json({ error: 'No se pudo crear la orden de producción' });
-    }
-
-    // Actualizar la línea del pedido para vincular la orden y marcar produccion_creada
-    await sql`
-      UPDATE pedido_venta_productos SET orden_produccion_id = ${orden.id}, produccion_creada = TRUE WHERE id = ${lineaId}
-    `;
-
-    await sql`COMMIT`;
+    const orden = await crearOrdenDeLinea(sql, lineaId, cantidad);
+    if (!orden) return res.status(500).json({ error: 'No se pudo crear la orden de producción' });
     return res.status(201).json({ ok: true, orden });
   } catch (err) {
-    try {
-      await sql`ROLLBACK`;
-    } catch (e) { }
     console.error('Error creando orden desde pedido:', err && err.message ? err.message : err);
     return res.status(500).json({ error: err.message });
   }
