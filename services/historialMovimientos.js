@@ -6,7 +6,11 @@
 //   Si alguna vez se cambió el stock sin anotar movimiento, los saldos viejos no cuadran exactamente.
 // - "Revisar": solo los ajustes manuales (Productos → Ajustar).
 // - "Función quitada": producción sin pedido (Producir desde Fórmulas, quitado el 2026-12-05).
+// - En las esencias: lo que apartan los pedidos pendientes y cuándo se soltó sin usarse ("Apartado
+//   soltado", cantidad 0: el inventario no cambia). Ver services/esenciaApartada.js (2026-12-15).
 // - Fechas y horas en hora de Venezuela (la base guarda UTC).
+
+const { resumenApartado, soltadas } = require('./esenciaApartada');
 
 const ZONA = 'America/Caracas';
 const num = (v) => Number(v || 0);
@@ -119,17 +123,39 @@ async function historialProducto(sql, productoId, desde, hasta) {
     rows.forEach((o) => ordenes.set(Number(o.id), { pedido_id: o.pedido_id ? Number(o.pedido_id) : null, formula_nombre: o.formula_nombre }));
   }
 
+  // Esencias que cuenta la tienda: lo apartado ahora y lo que se soltó
+  const esEsencia = /^esc\..*insp/i.test(String(prod.nombre || '').trim());
+  const [apartado, sueltas] = esEsencia
+    ? await Promise.all([resumenApartado(Number(prod.id)), soltadas(Number(prod.id), desde)])
+    : [null, []];
+
   // Nombres de quienes hicieron los movimientos (se guarda el correo)
-  const correos = [...new Set(movs.map((m) => m.usuario).filter(Boolean))];
+  const correos = [...new Set([...movs, ...sueltas].map((m) => m.usuario).filter(Boolean))];
   const nombres = new Map();
   if (correos.length) {
     const us = await sql`SELECT email, nombre FROM usuarios WHERE email = ANY(${correos})`;
     us.forEach((u) => nombres.set(u.email, (u.nombre && String(u.nombre).trim()) || u.email));
   }
 
+  const nombreDe = (correo) => (correo ? nombres.get(correo) || correo : null);
+
   let saldo = num(prod.hay);
   const lista = [];
+  // Lo soltado se intercala por fecha y no cambia el saldo
+  const porPoner = [...sueltas];
+  const ponerSueltas = (hastaFecha) => {
+    while (porPoner.length && (!hastaFecha || porPoner[0].fecha >= hastaFecha)) {
+      const s = porPoner.shift();
+      if (hasta && s.fecha.slice(0, 10) > hasta) continue;
+      lista.push({
+        id: -Number(s.id), fecha: s.fecha, cantidad: 0, quedo: saldo, almacen: null, usuario: nombreDe(s.usuario), motivo: '',
+        tipo: 'soltado', titulo: `Se soltaron ${num(s.gramos).toLocaleString('es-VE')} g apartados`,
+        detalle: `${s.motivo} · ${s.detalle}`, pedido_id: Number(s.pedido_venta_id), ml: null, revisar: false, antiguo: false,
+      });
+    }
+  };
   for (const m of movs) {
+    ponerSueltas(m.fecha);
     const signo = m.tipo === 'salida' ? -1 : 1;
     const cantidad = signo * num(m.cantidad);
     const quedo = saldo;
@@ -138,12 +164,14 @@ async function historialProducto(sql, productoId, desde, hasta) {
     lista.push({
       id: Number(m.id), fecha: m.fecha, cantidad, quedo,
       almacen: m.almacen || null,
-      usuario: m.usuario ? (nombres.get(m.usuario) || m.usuario) : null,
+      usuario: nombreDe(m.usuario),
       motivo: m.motivo || '',
       ...clasificar(m, ordenes, clase),
     });
   }
+  ponerSueltas();
   return {
+    apartado,
     producto: { id: Number(prod.id), nombre: prod.nombre, nombre_mirra: prod.nombre_mirra, clase, unidad: prod.unidad, hay: num(prod.hay) },
     // Lo que había al empezar el periodo (para el gráfico)
     inicial: saldo,

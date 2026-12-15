@@ -2,6 +2,25 @@ const { neon } = require('@neondatabase/serverless');
 
 const sql = neon(process.env.DATABASE_URL);
 
+// Frascos que piden los pedidos pendientes y los que ya se les produjeron (también la usa esenciaApartada.js,
+// para que la pantalla Movimientos muestre exactamente lo que descuenta la tienda)
+const PENDIENTES_Y_PRODUCIDOS = `
+  pendientes AS (
+    SELECT l.pedido_venta_id, l.formula_id, SUM(l.cantidad) AS pedidos
+    FROM pedido_venta_productos l
+    JOIN pedidos_venta pv ON pv.id = l.pedido_venta_id
+    WHERE l.formula_id IS NOT NULL
+      AND LOWER(COALESCE(pv.estado, '')) NOT IN ('completado', 'cancelado')
+    GROUP BY l.pedido_venta_id, l.formula_id
+  ),
+  producidos AS (
+    SELECT o.pedido_venta_id, o.formula_id, SUM(o.cantidad) AS hechos
+    FROM ordenes_produccion o
+    WHERE o.estado = 'Completada' AND o.pedido_venta_id IN (SELECT pedido_venta_id FROM pendientes)
+    GROUP BY o.pedido_venta_id, o.formula_id
+  )
+`;
+
 /**
  * Esencia LIBRE por materia prima = lo que hay en los almacenes de materia prima
  * (físico - comprometido) MENOS la esencia apartada por los pedidos pendientes.
@@ -23,20 +42,7 @@ const ESENCIA_LIBRE = `
     WHERE a.es_materia_prima IS TRUE
     GROUP BY i.producto_id
   ),
-  pendientes AS (
-    SELECT l.pedido_venta_id, l.formula_id, SUM(l.cantidad) AS pedidos
-    FROM pedido_venta_productos l
-    JOIN pedidos_venta pv ON pv.id = l.pedido_venta_id
-    WHERE l.formula_id IS NOT NULL
-      AND LOWER(COALESCE(pv.estado, '')) NOT IN ('completado', 'cancelado')
-    GROUP BY l.pedido_venta_id, l.formula_id
-  ),
-  producidos AS (
-    SELECT o.pedido_venta_id, o.formula_id, SUM(o.cantidad) AS hechos
-    FROM ordenes_produccion o
-    WHERE o.estado = 'Completada' AND o.pedido_venta_id IN (SELECT pedido_venta_id FROM pendientes)
-    GROUP BY o.pedido_venta_id, o.formula_id
-  ),
+  ${PENDIENTES_Y_PRODUCIDOS},
   apartada AS (
     SELECT fc.materia_prima_id AS producto_id,
            SUM(fc.cantidad * GREATEST(0, pe.pedidos - COALESCE(pr.hechos, 0))) AS gramos
@@ -216,4 +222,4 @@ async function getEsenciasQueNoAlcanzan(lineas, sqlClient = sql) {
   return [...porEsencia.values()].filter((x) => x.necesita > x.disponible + 1e-9);
 }
 
-module.exports = { getAgotadoProductIds, getFormulaIdsSinEsencia, getQuedanPocosProductIds, getEsenciaCatalogo, getEsenciasQueNoAlcanzan };
+module.exports = { PENDIENTES_Y_PRODUCIDOS, getAgotadoProductIds, getFormulaIdsSinEsencia, getQuedanPocosProductIds, getEsenciaCatalogo, getEsenciasQueNoAlcanzan };

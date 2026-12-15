@@ -40,6 +40,7 @@ const { usuarioActual } = require('../services/movimientosInventario');
 const { asegurarUsuarioPagos, monedaDe } = require('../services/pagosLista');
 const cashea = require('../services/cashea');
 const { producirOrden, crearOrdenesFaltantes } = require('../services/producirOrden');
+const { vigilarApartado } = require('../services/esenciaApartada');
 
 // Pedidos que se están cobrando en este momento: si recargan la página y vuelven a cobrar mientras el primer
 // envío sigue trabajando, el segundo se rechaza (evita pagos dobles). En memoria: hay un solo servidor.
@@ -2625,8 +2626,10 @@ router.put('/:id/status', async (req, res) => {
 
     // Cancelado u otros estados: actualizar sin efectos secundarios
     if (estado === 'Cancelado') {
+      const anotarSoltado = await vigilarApartado(pedidoId);
       await sql`UPDATE pedidos_venta SET estado = 'Cancelado' WHERE id = ${pedidoId}`;
       await revertirUsoCupon(pedidoId);
+      await anotarSoltado('cancelado');
       return res.json({ success: true, estado: 'Cancelado' });
     }
 
@@ -2654,6 +2657,9 @@ router.post('/:id/cancelar', async (req, res) => {
       await sql`ROLLBACK`;
       return res.status(400).json({ error: 'No se puede cancelar un pedido ya completado' });
     }
+
+    // La esencia que el pedido apartaba sin producir queda libre: se anota para Movimientos
+    const anotarSoltado = await vigilarApartado(pedidoId);
 
     const lineas =
       await sql`SELECT * FROM pedido_venta_productos WHERE pedido_venta_id = ${pedidoId}`;
@@ -2857,6 +2863,7 @@ router.post('/:id/cancelar', async (req, res) => {
     }
 
     await sql`COMMIT`;
+    await anotarSoltado('cancelado');
 
     // Ejecutar recalculo global en background para asegurar consistencia en todos los productos
     try {
@@ -3152,12 +3159,14 @@ router.delete('/:pedidoId/lineas/:lineaId', async (req, res) => {
       await sql`ROLLBACK`;
       return res.status(400).json({ error: 'La cantidad a quitar debe ser un número entero mayor que cero' });
     }
+    const anotarSoltado = await vigilarApartado(pedidoId);
     if (cantidadQuitar < cantidadActual) {
       await sql`UPDATE pedido_venta_productos SET cantidad = cantidad - ${cantidadQuitar} WHERE id = ${lineaId}`;
     } else {
       await sql`DELETE FROM pedido_venta_productos WHERE id = ${lineaId}`;
     }
     await sql`COMMIT`;
+    await anotarSoltado('quitado del pedido');
 
     // Con menos productos, el descuento del cupón (o al mayor) también baja
     await recalcularDescuentoCupon(pedidoId);
