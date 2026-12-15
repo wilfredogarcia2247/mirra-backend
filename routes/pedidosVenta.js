@@ -2641,7 +2641,8 @@ router.put('/:id/status', async (req, res) => {
 });
 
 // POST /api/pedidos-venta/:id/cancelar -> marcar pedido Cancelado (no libera reservas automáticamente)
-router.post('/:id/cancelar', async (req, res) => {
+// Con cobrar(): no se puede cancelar dos veces a la vez ni mientras se está cobrando el mismo pedido
+router.post('/:id/cancelar', cobrar(async (req, res) => {
   const pedidoId = Number(req.params.id);
   if (isNaN(pedidoId)) return res.status(400).json({ error: 'ID inválido' });
   try {
@@ -2656,6 +2657,11 @@ router.post('/:id/cancelar', async (req, res) => {
     if (pedido.estado === 'Completado') {
       await sql`ROLLBACK`;
       return res.status(400).json({ error: 'No se puede cancelar un pedido ya completado' });
+    }
+    // Ya cancelado (otro aparato o pantalla vieja): antes devolvía otra vez la esencia producida (2026-12-15)
+    if (pedido.estado === 'Cancelado') {
+      await sql`ROLLBACK`;
+      return res.status(409).json({ error: 'Este pedido ya estaba cancelado' });
     }
 
     // La esencia que el pedido apartaba sin producir queda libre: se anota para Movimientos
@@ -2906,7 +2912,7 @@ router.post('/:id/cancelar', async (req, res) => {
     console.error('Error cancelando pedido:', err);
     return res.status(500).json({ error: 'Error cancelando pedido', detail: err.message });
   }
-});
+}));
 
 // POST /api/pedidos-venta/:id/reactivar -> un pedido Cancelado vuelve a Pendiente (deshace lo que hizo cancelar)
 //  1. Lo producido que se devolvió al inventario al cancelar (frascos y componentes) se vuelve a sacar,
