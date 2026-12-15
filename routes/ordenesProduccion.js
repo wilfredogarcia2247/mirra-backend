@@ -185,10 +185,11 @@ router.get('/resumen-por-materia', async (req, res) => {
 
 // GET /api/ordenes-produccion/detailed
 // Devuelve órdenes de producción con nombre del producto terminado y los componentes que usa
-// Soporta filtro opcional: ?pedido_id=X
+// Soporta filtros opcionales: ?pedido_id=X o ?id=X (una sola orden). Sin filtro devuelve TODAS: no usarlo así en pantallas.
 router.get('/detailed', async (req, res) => {
   try {
-    const { pedido_id } = req.query;
+    const { pedido_id, id } = req.query;
+    const soloId = id != null && Number.isInteger(Number(id)) ? Number(id) : null;
 
     // Construir consulta optimizada con JSON aggregation para evitar N+1
     let query;
@@ -221,7 +222,7 @@ router.get('/detailed', async (req, res) => {
         ORDER BY o.id DESC
       `;
     } else {
-      // Sin filtro: devolver todas las órdenes
+      // Una sola orden (?id=) o, sin filtro, todas
       query = sql`
         SELECT 
           o.id, o.producto_terminado_id, o.cantidad, o.formula_id, o.estado, o.fecha, o.pedido_venta_id,
@@ -244,6 +245,7 @@ router.get('/detailed', async (req, res) => {
         LEFT JOIN formula_componentes fc ON fc.formula_id = o.formula_id
         LEFT JOIN productos prod ON prod.id = fc.materia_prima_id
         LEFT JOIN ingredientes ing ON ing.id = fc.materia_prima_id
+        WHERE (${soloId}::int IS NULL OR o.id = ${soloId}::int)
         GROUP BY o.id, p.nombre
         ORDER BY o.id DESC
       `;
