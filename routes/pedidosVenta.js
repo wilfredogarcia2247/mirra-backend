@@ -39,6 +39,24 @@ const {
 const { usuarioActual } = require('../services/movimientosInventario');
 const { asegurarUsuarioPagos, monedaDe } = require('../services/pagosLista');
 const cashea = require('../services/cashea');
+const { producirOrden, crearOrdenesFaltantes, crearOrdenDeLinea } = require('../services/producirOrden');
+const { vigilarApartado } = require('../services/esenciaApartada');
+
+// Pedidos que se están cobrando en este momento: si recargan la página y vuelven a cobrar mientras el primer
+// envío sigue trabajando, el segundo se rechaza (evita pagos dobles). En memoria: hay un solo servidor.
+const pedidosCobrando = new Set();
+const cobrar = (trabajo) => async (req, res) => {
+  const id = Number(req.params.id);
+  if (pedidosCobrando.has(id)) {
+    return res.status(409).json({ error: 'Este pedido ya se está procesando, espera unos segundos.' });
+  }
+  pedidosCobrando.add(id);
+  try {
+    return await trabajo(req, res);
+  } finally {
+    pedidosCobrando.delete(id); // al terminar el trabajo, no al cerrarse la conexión (si recargan, sigue)
+  }
+};
 
 const SLOW_QUERY_MS = Number(process.env.SLOW_QUERY_MS || 700);
 const PROFILE_QUERIES = String(process.env.PROFILE_QUERIES || 'true').toLowerCase() !== 'false';
@@ -1767,7 +1785,7 @@ async function completarPedidoTransaccional(pedidoId, options) {
 }
 
 // POST /api/pedidos-venta/:id/completar (usa helper transaccional)
-router.post('/:id/completar', async (req, res) => {
+router.post('/:id/completar', cobrar(async (req, res) => {
   const pedidoId = Number(req.params.id);
 
   console.log('--- PETICIÓN DE DESCARGO (PEDIDO VENTA) ---');
@@ -1802,10 +1820,10 @@ router.post('/:id/completar', async (req, res) => {
     console.error(err);
     return res.status(500).json({ error: err.message });
   }
-});
+}));
 
 // POST /api/pedidos-venta/:id/finalizar -> endpoint explícito para completar y registrar pago
-router.post('/:id/finalizar', async (req, res) => {
+router.post('/:id/finalizar', cobrar(async (req, res) => {
   const pedidoId = Number(req.params.id);
 
   console.log('--- PETICIÓN DE FINALIZAR Y DESCARGAR ---');
@@ -1840,7 +1858,7 @@ router.post('/:id/finalizar', async (req, res) => {
     console.error(err);
     return res.status(500).json({ error: err.message });
   }
-});
+}));
 
 // POST /api/pedidos-venta/:id/pagos -> registrar pago adicional sin cambiar estado del pedido
 router.post('/:id/pagos', async (req, res) => {
@@ -1947,7 +1965,7 @@ router.post('/:id/pagos', async (req, res) => {
 // financia Cashea (la calcula el servidor: total − lo ya pagado − inicial). No completa el pedido: el panel
 // lo completa después por el camino de siempre. Body: { inicial: { banco_id, forma_pago_id, monto, referencia,
 // fecha_transaccion }, cuotas: 3|6, orden }
-router.post('/:id/pago-cashea', async (req, res) => {
+router.post('/:id/pago-cashea', cobrar(async (req, res) => {
   try {
     const r = await cashea.registrarPagoCashea(req.params.id, req.body, usuarioActual());
     await snapshotPaidOrderCommission(Number(req.params.id), sql).catch(() => {});
@@ -1957,7 +1975,7 @@ router.post('/:id/pago-cashea', async (req, res) => {
     console.error('Error registrando pago con Cashea:', err);
     return res.status(500).json({ error: 'Error registrando el pago con Cashea' });
   }
-});
+}));
 
 // POST /api/pedidos-venta/:id/items -> agregar más items (líneas) a un pedido existente
 router.post('/:id/items', async (req, res) => {
@@ -2608,8 +2626,10 @@ router.put('/:id/status', async (req, res) => {
 
     // Cancelado u otros estados: actualizar sin efectos secundarios
     if (estado === 'Cancelado') {
+      const anotarSoltado = await vigilarApartado(pedidoId);
       await sql`UPDATE pedidos_venta SET estado = 'Cancelado' WHERE id = ${pedidoId}`;
       await revertirUsoCupon(pedidoId);
+      await anotarSoltado('cancelado');
       return res.json({ success: true, estado: 'Cancelado' });
     }
 
@@ -2621,7 +2641,8 @@ router.put('/:id/status', async (req, res) => {
 });
 
 // POST /api/pedidos-venta/:id/cancelar -> marcar pedido Cancelado (no libera reservas automáticamente)
-router.post('/:id/cancelar', async (req, res) => {
+// Con cobrar(): no se puede cancelar dos veces a la vez ni mientras se está cobrando el mismo pedido
+router.post('/:id/cancelar', cobrar(async (req, res) => {
   const pedidoId = Number(req.params.id);
   if (isNaN(pedidoId)) return res.status(400).json({ error: 'ID inválido' });
   try {
@@ -2637,6 +2658,14 @@ router.post('/:id/cancelar', async (req, res) => {
       await sql`ROLLBACK`;
       return res.status(400).json({ error: 'No se puede cancelar un pedido ya completado' });
     }
+    // Ya cancelado (otro aparato o pantalla vieja): antes devolvía otra vez la esencia producida (2026-12-15)
+    if (pedido.estado === 'Cancelado') {
+      await sql`ROLLBACK`;
+      return res.status(409).json({ error: 'Este pedido ya estaba cancelado' });
+    }
+
+    // La esencia que el pedido apartaba sin producir queda libre: se anota para Movimientos
+    const anotarSoltado = await vigilarApartado(pedidoId);
 
     const lineas =
       await sql`SELECT * FROM pedido_venta_productos WHERE pedido_venta_id = ${pedidoId}`;
@@ -2840,6 +2869,7 @@ router.post('/:id/cancelar', async (req, res) => {
     }
 
     await sql`COMMIT`;
+    await anotarSoltado('cancelado');
 
     // Ejecutar recalculo global en background para asegurar consistencia en todos los productos
     try {
@@ -2882,7 +2912,7 @@ router.post('/:id/cancelar', async (req, res) => {
     console.error('Error cancelando pedido:', err);
     return res.status(500).json({ error: 'Error cancelando pedido', detail: err.message });
   }
-});
+}));
 
 // POST /api/pedidos-venta/:id/reactivar -> un pedido Cancelado vuelve a Pendiente (deshace lo que hizo cancelar)
 //  1. Lo producido que se devolvió al inventario al cancelar (frascos y componentes) se vuelve a sacar,
@@ -3040,58 +3070,28 @@ router.post('/:id/reactivar', async (req, res) => {
 
 // Crear orden de producción asociada a una línea de pedido
 // POST /api/pedidos-venta/:pedidoId/lineas/:lineaId/ordenes-produccion
+// Si la línea ya tiene su orden, devuelve esa misma: un doble toque no produce dos veces (2026-12-15).
 router.post('/:pedidoId/lineas/:lineaId/ordenes-produccion', async (req, res) => {
   const pedidoId = Number(req.params.pedidoId);
   const lineaId = Number(req.params.lineaId);
   if (isNaN(pedidoId) || isNaN(lineaId)) return res.status(400).json({ error: 'ID inválido' });
   try {
-    await sql`BEGIN`;
-    // Bloquear pedido y línea
-    const pedidoRows = await sql`SELECT * FROM pedidos_venta WHERE id = ${pedidoId} FOR UPDATE`;
-    if (!pedidoRows || pedidoRows.length === 0) {
-      await sql`ROLLBACK`;
-      return res.status(404).json({ error: 'Pedido no encontrado' });
-    }
-    const lineaRows = await sql`SELECT * FROM pedido_venta_productos WHERE id = ${lineaId} AND pedido_venta_id = ${pedidoId} FOR UPDATE`;
-    if (!lineaRows || lineaRows.length === 0) {
-      await sql`ROLLBACK`;
-      return res.status(404).json({ error: 'Línea de pedido no encontrada' });
-    }
+    const [pedidoRows, lineaRows] = await Promise.all([
+      sql`SELECT id FROM pedidos_venta WHERE id = ${pedidoId}`,
+      sql`SELECT * FROM pedido_venta_productos WHERE id = ${lineaId} AND pedido_venta_id = ${pedidoId}`,
+    ]);
+    if (!pedidoRows.length) return res.status(404).json({ error: 'Pedido no encontrado' });
     const linea = lineaRows[0];
-    if (!linea.formula_id) {
-      await sql`ROLLBACK`;
-      return res.status(400).json({ error: 'La línea no tiene formula_id asociada' });
-    }
+    if (!linea) return res.status(404).json({ error: 'Línea de pedido no encontrada' });
+    if (!linea.formula_id) return res.status(400).json({ error: 'La línea no tiene formula_id asociada' });
 
-    // Crear orden de producción usando la fórmula y la cantidad de la línea
-    const cantidad = Number(req.body.cantidad != null ? req.body.cantidad : linea.cantidad);
-    if (isNaN(cantidad) || cantidad <= 0) {
-      await sql`ROLLBACK`;
-      return res.status(400).json({ error: 'Cantidad inválida para la orden' });
-    }
+    const cantidad = Number(req.body?.cantidad != null ? req.body.cantidad : linea.cantidad);
+    if (isNaN(cantidad) || cantidad <= 0) return res.status(400).json({ error: 'Cantidad inválida para la orden' });
 
-    // Insertar orden con pedido_venta_id para permitir filtrado eficiente
-    const ordenInserted = await sql`
-      INSERT INTO ordenes_produccion (producto_terminado_id, cantidad, formula_id, estado, fecha, pedido_venta_id)
-      VALUES (${linea.producto_id}, ${cantidad}, ${linea.formula_id}, ${'Pendiente'}, NOW(), ${pedidoId}) RETURNING *
-    `;
-    const orden = ordenInserted && ordenInserted[0] ? ordenInserted[0] : null;
-    if (!orden) {
-      await sql`ROLLBACK`;
-      return res.status(500).json({ error: 'No se pudo crear la orden de producción' });
-    }
-
-    // Actualizar la línea del pedido para vincular la orden y marcar produccion_creada
-    await sql`
-      UPDATE pedido_venta_productos SET orden_produccion_id = ${orden.id}, produccion_creada = TRUE WHERE id = ${lineaId}
-    `;
-
-    await sql`COMMIT`;
+    const orden = await crearOrdenDeLinea(sql, lineaId, cantidad);
+    if (!orden) return res.status(500).json({ error: 'No se pudo crear la orden de producción' });
     return res.status(201).json({ ok: true, orden });
   } catch (err) {
-    try {
-      await sql`ROLLBACK`;
-    } catch (e) { }
     console.error('Error creando orden desde pedido:', err && err.message ? err.message : err);
     return res.status(500).json({ error: err.message });
   }
@@ -3135,12 +3135,14 @@ router.delete('/:pedidoId/lineas/:lineaId', async (req, res) => {
       await sql`ROLLBACK`;
       return res.status(400).json({ error: 'La cantidad a quitar debe ser un número entero mayor que cero' });
     }
+    const anotarSoltado = await vigilarApartado(pedidoId);
     if (cantidadQuitar < cantidadActual) {
       await sql`UPDATE pedido_venta_productos SET cantidad = cantidad - ${cantidadQuitar} WHERE id = ${lineaId}`;
     } else {
       await sql`DELETE FROM pedido_venta_productos WHERE id = ${lineaId}`;
     }
     await sql`COMMIT`;
+    await anotarSoltado('quitado del pedido');
 
     // Con menos productos, el descuento del cupón (o al mayor) también baja
     await recalcularDescuentoCupon(pedidoId);
@@ -3195,10 +3197,14 @@ router.delete('/:pedidoId/lineas/:lineaId', async (req, res) => {
 });
 
 // POST /api/pedidos-venta/:id/completar-todo-atomico
-// Endpoint atómico que completa TODAS las órdenes de producción pendientes de un pedido
-// y luego finaliza el pedido (con pago opcional) en una sola transacción
-// Body: { almacen_venta_id: number, pago?: {...} }
-router.post('/:id/completar-todo-atomico', async (req, res) => {
+// Cobrar y completar en un solo envío: termina las órdenes de producción pendientes del pedido, guarda el pago
+// y completa el pedido. Si la tablet recarga la página, el servidor sigue hasta terminar.
+// Body: { almacen_venta_id, pago?: {...}, ajustes? }
+// POST /api/pedidos-venta/:id/completar-con-cashea -> lo mismo con Cashea. Body: { almacen_venta_id, cashea: { inicial,
+// cuotas, orden } }. Dirección propia a propósito: un servidor sin este cambio responde 404 en vez de completar sin cobrar.
+// Con Cashea (2026-12-15; antes el panel hacía cada paso por separado): se revisan los datos, se crean las
+// órdenes que falten, se produce, se guardan los dos pagos y se completa. Si falta esencia, no se cobra.
+const cobrarYCompletar = (conCashea) => cobrar(async (req, res) => {
   const pedidoId = Number(req.params.id);
   if (isNaN(pedidoId)) return res.status(400).json({ error: 'ID inválido' });
 
@@ -3209,212 +3215,96 @@ router.post('/:id/completar-todo-atomico', async (req, res) => {
   if (!almacen_venta_id || isNaN(Number(almacen_venta_id))) {
     return res.status(400).json({ error: 'almacen_venta_id requerido' });
   }
+  if (conCashea !== (body.cashea != null) || (conCashea && pago)) return res.status(400).json({ error: 'Datos del pago inválidos' });
 
   const pagoError = validarPagoObj(pago);
   if (pagoError) return res.status(400).json({ error: pagoError });
 
+  const ordenesCompletadas = [];
+  let pagosCashea = null;
   try {
-    await sql`BEGIN`;
-
-    // 1. Verificar que el pedido existe y bloquearlo
-    const pedidoRows = await sql`SELECT * FROM pedidos_venta WHERE id = ${pedidoId} FOR UPDATE`;
-    if (!pedidoRows || pedidoRows.length === 0) {
-      await sql`ROLLBACK`;
-      return res.status(404).json({ error: 'Pedido no encontrado' });
+    // 1. Pedido y almacén destino
+    const [pedidoRows, dest] = await Promise.all([
+      sql`SELECT id, estado FROM pedidos_venta WHERE id = ${pedidoId}`,
+      sql`SELECT id, es_materia_prima FROM almacenes WHERE id = ${Number(almacen_venta_id)}`,
+    ]);
+    if (!pedidoRows.length) return res.status(404).json({ error: 'Pedido no encontrado' });
+    if (pedidoRows[0].estado === 'Completado') return res.status(400).json({ error: 'Pedido ya está completado' });
+    if (!dest.length) return res.status(400).json({ error: `Almacén destino ${almacen_venta_id} no encontrado` });
+    if (dest[0].es_materia_prima === true) {
+      return res.status(400).json({ error: 'El almacén destino no puede ser marcado como materia prima' });
     }
 
-    const pedido = pedidoRows[0];
-    if (pedido.estado === 'Completado') {
-      await sql`ROLLBACK`;
-      return res.status(400).json({ error: 'Pedido ya está completado' });
+    // 2. Cashea: revisar los datos antes de tocar el inventario, y crear las órdenes que falten
+    let casheaListo = null;
+    if (conCashea) {
+      casheaListo = await cashea.prepararPagoCashea(pedidoId, body.cashea);
+      await crearOrdenesFaltantes(sql, pedidoId);
     }
 
-    // 2. Obtener todas las órdenes de producción pendientes para este pedido
+    // 3. Terminar las órdenes pendientes de este pedido (una tras otra: comparten alcohol y fijador)
     const ordenesPendientes = await sql`
-      SELECT * FROM ordenes_produccion 
+      SELECT * FROM ordenes_produccion
       WHERE pedido_venta_id = ${pedidoId} AND estado = 'Pendiente'
       ORDER BY id ASC
-      FOR UPDATE
     `;
-
-    const ordenesCompletadas = [];
     const errorMessages = [];
-
-    // 3. Completar cada orden de producción
     for (const orden of ordenesPendientes) {
       try {
-        // Verificar almacén destino
-        const dest = await sql`SELECT * FROM almacenes WHERE id = ${almacen_venta_id} FOR NO KEY UPDATE`;
-        if (!dest || dest.length === 0) {
-          throw new Error(`Almacén destino ${almacen_venta_id} no encontrado`);
-        }
-        if (dest[0].es_materia_prima === true) {
-          throw new Error('El almacén destino no puede ser marcado como materia prima');
-        }
-
-        // Obtener componentes de la fórmula
-        const componentes = await sql`SELECT * FROM formula_componentes WHERE formula_id = ${orden.formula_id}`;
-        if (!componentes || componentes.length === 0) {
-          throw new Error(`Fórmula ${orden.formula_id} sin componentes`);
-        }
-
-        const qty = Number(orden.cantidad);
-        const inventoryUpdates = [];
-
-        // Preparar movimientos de inventario
-        for (const comp of componentes) {
-          let required = Number(comp.cantidad) * qty;
-
-          const mpInventarios = await sql`
-            SELECT i.* FROM inventario i
-            JOIN almacenes a ON a.id = i.almacen_id
-            WHERE i.producto_id = ${comp.materia_prima_id} AND a.es_materia_prima = true
-            ORDER BY (i.stock_fisico - i.stock_comprometido) DESC
-            FOR UPDATE
-          `;
-
-          let totalAvailable = 0;
-          for (const inv of mpInventarios) {
-            totalAvailable += Number(inv.stock_fisico) - Number(inv.stock_comprometido);
-          }
-
-          if (totalAvailable < required) {
-            throw new Error(await mensajeFaltaMateriaPrima(sql, { productoTerminadoId: orden.producto_terminado_id, formulaId: orden.formula_id, materiaPrimaId: comp.materia_prima_id, requerido: required, disponible: totalAvailable }));
-          }
-
-          for (const inv of mpInventarios) {
-            if (required <= 0) break;
-            const available = Number(inv.stock_fisico) - Number(inv.stock_comprometido);
-            if (available <= 0) continue;
-            const take = Math.min(available, required);
-
-            inventoryUpdates.push({
-              inv_id: inv.id,
-              take: take,
-              materia_prima_id: comp.materia_prima_id,
-              almacen_id: inv.almacen_id
-            });
-
-            required -= take;
-          }
-        }
-
-        // Ejecutar updates de inventario (dentro de la transacción ya abierta)
-        // Aunque son queries individuales, al estar en una transacción son muy rápidas
-        // y no sufren overhead de red
-        if (inventoryUpdates.length > 0) {
-          for (const update of inventoryUpdates) {
-            const consumed = await sql`
-              UPDATE inventario
-              SET 
-                stock_fisico = stock_fisico - ${update.take},
-                stock_comprometido = GREATEST(0, stock_comprometido - ${update.take})
-              WHERE id = ${update.inv_id} AND stock_fisico - ${update.take} >= 0
-              RETURNING id
-            `;
-
-            if (!consumed || consumed.length === 0) {
-              throw new Error(await mensajeFaltaMateriaPrima(sql, { productoTerminadoId: orden.producto_terminado_id, formulaId: orden.formula_id, materiaPrimaId: update.materia_prima_id }));
-            }
-          }
-
-          // Insertar movimientos de inventario
-          for (const update of inventoryUpdates) {
-            await sql`
-              INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo, usuario)
-              VALUES (${update.materia_prima_id}, ${update.almacen_id}, 'salida', ${update.take}, ${'Producción orden ' + orden.id}, ${usuarioActual()})
-            `;
-          }
-        }
-
-        // Incrementar inventario del producto terminado
-        const prodId = orden.producto_terminado_id;
-        const existing = await sql`
-          SELECT * FROM inventario 
-          WHERE producto_id = ${prodId} AND almacen_id = ${almacen_venta_id} 
-          FOR UPDATE
-        `;
-
-        if (existing && existing.length > 0) {
-          await sql`
-            UPDATE inventario 
-            SET stock_fisico = stock_fisico + ${qty} 
-            WHERE id = ${existing[0].id}
-          `;
-        } else {
-          await sql`
-            INSERT INTO inventario (producto_id, almacen_id, stock_fisico, stock_comprometido) 
-            VALUES (${prodId}, ${almacen_venta_id}, ${qty}, 0)
-          `;
-        }
-
-        await sql`
-          INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo, usuario) 
-          VALUES (${prodId}, ${almacen_venta_id}, 'entrada', ${qty}, ${'Producción orden ' + orden.id}, ${usuarioActual()})
-        `;
-
-        // Marcar orden como completada
-        await sql`UPDATE ordenes_produccion SET estado = 'Completada' WHERE id = ${orden.id}`;
-
+        await producirOrden(sql, orden, Number(almacen_venta_id));
         ordenesCompletadas.push(orden.id);
-
       } catch (ordenErr) {
         errorMessages.push(`Orden ${orden.id}: ${ordenErr.message}`);
-        // No lanzar error aquí, continuar con la siguiente orden
       }
     }
-
-    // Si hubo errores en alguna orden, hacer rollback
     if (errorMessages.length > 0) {
-      await sql`ROLLBACK`;
-      return res.status(400).json({
-        error: 'Error completando órdenes de producción',
-        details: errorMessages
-      });
+      return res.status(400).json({ error: 'Error completando órdenes de producción', details: errorMessages });
     }
 
-    // 4. Completar el pedido usando la función transaccional existente
-    // Primero hacer COMMIT de las órdenes
-    await sql`COMMIT`;
+    // 4. Cashea: guardar los dos pagos solo si todo quedó producido
+    if (casheaListo) {
+      const lineas = await sql`SELECT * FROM pedido_venta_productos WHERE pedido_venta_id = ${pedidoId}`;
+      await exigirProduccionDelPedido(pedidoId, lineas);
+      pagosCashea = await cashea.guardarPagoCashea(casheaListo, usuarioActual());
+    }
 
-    // Luego completar el pedido (inicia su propia transacción)
-    try {
-      const options = {};
-      if (pago) options.pago = pago;
-      if (ajustesProvided) options.ajustes = ajustesPayload;
-      const optionsProvided = Object.keys(options).length > 0;
-      const result = optionsProvided
-        ? await completarPedidoTransaccional(pedidoId, options)
-        : await completarPedidoTransaccional(pedidoId);
-      return res.json({
-        success: true,
-        pedido_id: pedidoId,
-        ordenes_completadas: ordenesCompletadas,
-        mensaje: `Pedido completado exitosamente. ${ordenesCompletadas.length} órdenes de producción completadas.`,
-        result
-      });
-    } catch (completarErr) {
-      // Si falla al completar el pedido, devolver error
-      if (completarErr && (completarErr.code === 'INVALID_AJUSTES' || completarErr.code === 'NOT_PRODUCED')) {
-        return res.status(400).json({
-          error: completarErr.message,
-          ordenes_completadas: ordenesCompletadas
-        });
-      }
-      return res.status(500).json({
-        error: 'Órdenes completadas pero error al finalizar pedido',
-        details: completarErr.message,
+    // 5. Completar el pedido con la función de siempre
+    const options = {};
+    if (pago) options.pago = pago;
+    if (ajustesProvided) options.ajustes = ajustesPayload;
+    const result = Object.keys(options).length > 0
+      ? await completarPedidoTransaccional(pedidoId, options)
+      : await completarPedidoTransaccional(pedidoId);
+    return res.json({
+      success: true,
+      pedido_id: pedidoId,
+      ordenes_completadas: ordenesCompletadas,
+      mensaje: `Pedido completado exitosamente. ${ordenesCompletadas.length} órdenes de producción completadas.`,
+      ...(pagosCashea ? { cashea: pagosCashea } : {}),
+      result
+    });
+  } catch (err) {
+    if (pagosCashea) {
+      console.error('Cashea: pagos guardados pero el pedido no se completó:', err);
+      return res.status(400).json({
+        error: `Los dos pagos quedaron registrados, pero no se pudo completar el pedido: ${err.message}`,
+        pagos_guardados: true,
         ordenes_completadas: ordenesCompletadas
       });
     }
-
-  } catch (err) {
-    try {
-      await sql`ROLLBACK`;
-    } catch (e) { }
+    if (err && err.status) return res.status(err.status).json({ error: err.message });
+    if (err && (err.code === 'INVALID_AJUSTES' || err.code === 'NOT_PRODUCED')) {
+      return res.status(400).json({ error: err.message, ordenes_completadas: ordenesCompletadas });
+    }
     console.error('Error en completar-todo-atomico:', err);
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({
+      error: ordenesCompletadas.length ? 'Órdenes completadas pero error al finalizar pedido' : err.message,
+      details: err.message,
+      ordenes_completadas: ordenesCompletadas
+    });
   }
 });
+router.post('/:id/completar-todo-atomico', cobrarYCompletar(false));
+router.post('/:id/completar-con-cashea', cobrarYCompletar(true));
 
 module.exports = router;

@@ -1,9 +1,8 @@
 const express = require('express');
-const { usuarioActual } = require('../services/movimientosInventario');
 const router = express.Router();
 const { neon } = require('@neondatabase/serverless');
 const sql = neon(process.env.DATABASE_URL);
-const { mensajeFaltaMateriaPrima } = require('../services/mensajesProduccion');
+const { producirOrden } = require('../services/producirOrden');
 
 function validarOrden(body) {
   if (!body.producto_terminado_id || isNaN(Number(body.producto_terminado_id)))
@@ -185,10 +184,11 @@ router.get('/resumen-por-materia', async (req, res) => {
 
 // GET /api/ordenes-produccion/detailed
 // Devuelve órdenes de producción con nombre del producto terminado y los componentes que usa
-// Soporta filtro opcional: ?pedido_id=X
+// Soporta filtros opcionales: ?pedido_id=X o ?id=X (una sola orden). Sin filtro devuelve TODAS: no usarlo así en pantallas.
 router.get('/detailed', async (req, res) => {
   try {
-    const { pedido_id } = req.query;
+    const { pedido_id, id } = req.query;
+    const soloId = id != null && Number.isInteger(Number(id)) ? Number(id) : null;
 
     // Construir consulta optimizada con JSON aggregation para evitar N+1
     let query;
@@ -221,7 +221,7 @@ router.get('/detailed', async (req, res) => {
         ORDER BY o.id DESC
       `;
     } else {
-      // Sin filtro: devolver todas las órdenes
+      // Una sola orden (?id=) o, sin filtro, todas
       query = sql`
         SELECT 
           o.id, o.producto_terminado_id, o.cantidad, o.formula_id, o.estado, o.fecha, o.pedido_venta_id,
@@ -244,6 +244,7 @@ router.get('/detailed', async (req, res) => {
         LEFT JOIN formula_componentes fc ON fc.formula_id = o.formula_id
         LEFT JOIN productos prod ON prod.id = fc.materia_prima_id
         LEFT JOIN ingredientes ing ON ing.id = fc.materia_prima_id
+        WHERE (${soloId}::int IS NULL OR o.id = ${soloId}::int)
         GROUP BY o.id, p.nombre
         ORDER BY o.id DESC
       `;
@@ -288,180 +289,31 @@ router.post('/', async (req, res) => {
 });
 
 // Completar una orden de producción: consumir materia prima y guardar producto terminado en almacén destino
-// POST /api/ordenes-produccion/:id/completar
-// Body: { almacen_venta_id, componentes_utilizados: [{ materia_prima_id, cantidad_total }] (opcional) }
+// POST /api/ordenes-produccion/:id/completar   Body: { almacen_venta_id }
+// Todo o nada en una transacción (services/producirOrden.js, 2026-12-15). Antes los pasos iban sueltos y un doble
+// envío descontaba la esencia dos veces. La usa "Varios pagos" y el botón Completar del pedido.
 router.post('/:id/completar', async (req, res) => {
   const ordenId = Number(req.params.id);
-  const { almacen_venta_id, componentes_utilizados } = req.body || {};
-
-  console.log('--- PETICIÓN DE DESCARGO (PRODUCCIÓN) ---');
-  console.log(`Orden ID: ${ordenId}`);
-  console.log('Body:', JSON.stringify(req.body, null, 2));
-  console.log('-----------------------------------------');
-
-  if (isNaN(ordenId)) return res.status(400).json({ error: 'ID inválido' });
-  if (!almacen_venta_id || isNaN(Number(almacen_venta_id)))
+  const almacenId = Number(req.body?.almacen_venta_id);
+  if (!Number.isInteger(ordenId)) return res.status(400).json({ error: 'ID inválido' });
+  if (!Number.isInteger(almacenId) || almacenId <= 0)
     return res.status(400).json({ error: 'almacen_venta_id requerido e inválido' });
   try {
-    await sql`BEGIN`;
-    const orden = await sql`SELECT * FROM ordenes_produccion WHERE id = ${ordenId} FOR UPDATE`;
-    if (!orden || orden.length === 0) {
-      await sql`ROLLBACK`;
-      return res.status(404).json({ error: 'Orden no encontrada' });
-    }
-    const ord = orden[0];
-    if (ord.estado === 'Completada') {
-      await sql`ROLLBACK`;
-      return res.status(400).json({ error: 'Orden ya está completada' });
-    }
+    const [[orden], [destino]] = await Promise.all([
+      sql`SELECT * FROM ordenes_produccion WHERE id = ${ordenId}`,
+      sql`SELECT * FROM almacenes WHERE id = ${almacenId}`,
+    ]);
+    if (!orden) return res.status(404).json({ error: 'Orden no encontrada' });
+    if (orden.estado === 'Completada') return res.status(400).json({ error: 'Orden ya está completada' });
+    if (!destino) return res.status(404).json({ error: 'Almacén destino no encontrado' });
+    if (destino.es_materia_prima === true)
+      return res.status(400).json({ error: 'El almacén destino no puede ser marcado como materia prima' });
 
-    // Verificar almacén destino: no debe estar marcado como materia prima
-    const dest =
-      await sql`SELECT * FROM almacenes WHERE id = ${almacen_venta_id} FOR NO KEY UPDATE`;
-    if (!dest || dest.length === 0) {
-      await sql`ROLLBACK`;
-      return res.status(404).json({ error: 'Almacén destino no encontrado' });
-    }
-    if (dest[0].es_materia_prima === true) {
-      await sql`ROLLBACK`;
-      return res
-        .status(400)
-        .json({ error: 'El almacén destino no puede ser marcado como materia prima' });
-    }
-
-    // Determinar qué componentes consumir
-    let itemsToConsume = [];
-    const qty = Number(ord.cantidad);
-
-    if (componentes_utilizados && Array.isArray(componentes_utilizados) && componentes_utilizados.length > 0) {
-      // Opción 1: El usuario envió cantidades manuales (Hubo cambios/errores en producción)
-      for (const c of componentes_utilizados) {
-        if (!c.materia_prima_id || isNaN(Number(c.materia_prima_id))) {
-          await sql`ROLLBACK`;
-          return res.status(400).json({ error: 'ID de materia prima inválido en componentes utilizados' });
-        }
-        const cant = Number(c.cantidad_total);
-        if (isNaN(cant) || cant < 0) {
-          await sql`ROLLBACK`;
-          return res.status(400).json({ error: 'Cantidad total inválida en componentes utilizados' });
-        }
-        itemsToConsume.push({
-          materia_prima_id: c.materia_prima_id,
-          cantidad_total: cant
-        });
-      }
-    } else {
-      // Opción 2: Producción perfecta, usar Fórmula estándar
-      const componentes =
-        await sql`SELECT * FROM formula_componentes WHERE formula_id = ${ord.formula_id}`;
-      // Si la fórmula no tiene componentes, no es un error critico, simplemente no se consume nada (puede ser un producto simple)
-      if (componentes && componentes.length > 0) {
-        itemsToConsume = componentes.map(comp => ({
-          materia_prima_id: comp.materia_prima_id,
-          cantidad_total: Number(comp.cantidad) * qty
-        }));
-      }
-    }
-
-    const movimientos = [];
-
-    // Verificar disponibilidad y consumir materia prima desde almacenes marcados como materia prima
-    for (const item of itemsToConsume) {
-      let required = item.cantidad_total;
-
-      // Si la cantidad es 0, no consumimos nada (ej. no se usó ese componente)
-      if (required <= 0) continue;
-
-      const mpInventarios = await sql`
-        SELECT i.* FROM inventario i
-        JOIN almacenes a ON a.id = i.almacen_id
-        WHERE i.producto_id = ${item.materia_prima_id} AND a.es_materia_prima = true
-        ORDER BY (i.stock_fisico - i.stock_comprometido) DESC
-        FOR UPDATE
-      `;
-
-      let totalAvailable = 0;
-      for (const inv of mpInventarios)
-        totalAvailable += Number(inv.stock_fisico) - Number(inv.stock_comprometido);
-
-      if (totalAvailable < required) {
-        await sql`ROLLBACK`;
-        return res
-          .status(400)
-          .json({ error: await mensajeFaltaMateriaPrima(sql, { productoTerminadoId: ord.producto_terminado_id, formulaId: ord.formula_id, materiaPrimaId: item.materia_prima_id, requerido: required, disponible: totalAvailable }) });
-      }
-
-      // Consumir inventario (queries individuales pero dentro de transacción = rápido)
-      for (const inv of mpInventarios) {
-        if (required <= 0) break;
-        const available = Number(inv.stock_fisico) - Number(inv.stock_comprometido);
-        if (available <= 0) continue;
-        const take = Math.min(available, required);
-
-        const consumed = await sql`
-          UPDATE inventario
-          SET stock_fisico = stock_fisico - ${take}, 
-              stock_comprometido = GREATEST(0, stock_comprometido - ${take})
-          WHERE id = ${inv.id} AND stock_fisico - ${take} >= 0
-          RETURNING id, stock_fisico, stock_comprometido
-        `;
-
-        if (!consumed || consumed.length === 0) {
-          await sql`ROLLBACK`;
-          return res.status(400).json({
-            error: await mensajeFaltaMateriaPrima(sql, { productoTerminadoId: ord.producto_terminado_id, formulaId: ord.formula_id, materiaPrimaId: item.materia_prima_id }),
-          });
-        }
-
-        await sql`
-          INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo, usuario) 
-          VALUES (${item.materia_prima_id}, ${inv.almacen_id}, 'salida', ${take}, ${'Producción orden ' + ordenId}, ${usuarioActual()})
-        `;
-
-        movimientos.push({
-          materia_prima_id: item.materia_prima_id,
-          almacen_id: inv.almacen_id,
-          cantidad: take,
-        });
-
-        required -= take;
-      }
-    }
-
-    // Incrementar inventario del producto terminado en almacen destino
-    const prodId = ord.producto_terminado_id;
-    const existing =
-      await sql`SELECT * FROM inventario WHERE producto_id = ${prodId} AND almacen_id = ${almacen_venta_id} FOR UPDATE`;
-    let destinoInv;
-    if (existing && existing.length > 0) {
-      const up =
-        await sql`UPDATE inventario SET stock_fisico = stock_fisico + ${qty} WHERE id = ${existing[0].id} RETURNING id, producto_id, almacen_id, stock_fisico, stock_comprometido`;
-      destinoInv = up[0];
-    } else {
-      const created =
-        await sql`INSERT INTO inventario (producto_id, almacen_id, stock_fisico, stock_comprometido) VALUES (${prodId}, ${almacen_venta_id}, ${qty}, 0) RETURNING id, producto_id, almacen_id, stock_fisico, stock_comprometido`;
-      destinoInv = created[0];
-    }
-    await sql`INSERT INTO inventario_movimientos (producto_id, almacen_id, tipo, cantidad, motivo, usuario) VALUES (${prodId}, ${almacen_venta_id}, 'entrada', ${qty}, ${'Producción orden ' + ordenId
-      }, ${usuarioActual()})`;
-
-    await sql`UPDATE ordenes_produccion SET estado = 'Completada' WHERE id = ${ordenId}`;
-
-    await sql`COMMIT`;
-    return res.json({
-      success: true,
-      orden: { ...ord, estado: 'Completada' },
-      movimientos,
-      inventario_destino: {
-        ...destinoInv,
-        stock_disponible: Number(destinoInv.stock_fisico) - Number(destinoInv.stock_comprometido),
-      },
-    });
+    const hecha = await producirOrden(sql, orden, almacenId, { permitirSinReceta: true });
+    if (!hecha) return res.status(400).json({ error: 'Orden ya está completada' });
+    return res.json({ success: true, orden: { ...orden, estado: 'Completada' } });
   } catch (err) {
-    try {
-      await sql`ROLLBACK`;
-    } catch (e) { }
-    return res.status(500).json({ error: err.message });
+    return res.status(err.status || 500).json({ error: err.message });
   }
 });
 

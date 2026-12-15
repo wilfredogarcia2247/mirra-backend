@@ -144,6 +144,11 @@ async function pagadoUsd(pedidoId, tasaPedido) {
  * Guarda dos pagos: la inicial (en su banco) y la parte de Cashea (calculada aquí: total − pagado − inicial).
  */
 async function registrarPagoCashea(pedidoId, datos, usuario) {
+  return guardarPagoCashea(await prepararPagoCashea(pedidoId, datos), usuario);
+}
+
+/** Revisa los datos y calcula los montos, sin guardar nada (para avisar antes de producir). */
+async function prepararPagoCashea(pedidoId, datos) {
   const id = Number(pedidoId);
   if (!Number.isInteger(id) || id <= 0) throw error(400, 'Pedido inválido');
   const d = datos || {};
@@ -160,22 +165,26 @@ async function registrarPagoCashea(pedidoId, datos, usuario) {
   if (!(monto > 0)) throw error(400, 'Escribe el monto de la inicial');
   if (!referencia) throw error(400, 'Escribe la referencia de la inicial');
 
-  const cuenta = await cuentaCashea();
+  const [cuenta, pedRows, bancoRows, total] = await Promise.all([
+    cuentaCashea(),
+    sql`SELECT id, estado, tasa_cambio_monto FROM pedidos_venta WHERE id = ${id}`,
+    sql`SELECT moneda FROM bancos WHERE id = ${bancoId}`,
+    totalPedidoUsd(id),
+  ]);
   if (bancoId === cuenta.banco_id) throw error(400, 'La inicial va al banco donde la pagó el cliente, no a Cashea');
 
-  const ped = (await sql`SELECT id, estado, tasa_cambio_monto FROM pedidos_venta WHERE id = ${id}`)[0];
+  const ped = pedRows[0];
   if (!ped) throw error(404, 'Pedido no encontrado');
   const estado = String(ped.estado || '').trim().toLowerCase();
   if (estado.startsWith('cancel')) throw error(400, 'El pedido está cancelado');
   if (estado.startsWith('complet')) throw error(400, 'El pedido ya está completado');
-  const banco = (await sql`SELECT moneda FROM bancos WHERE id = ${bancoId}`)[0];
+  const banco = bancoRows[0];
   if (!banco) throw error(400, 'Banco no encontrado');
 
   const tasaPedido = num(ped.tasa_cambio_monto) > 1 ? num(ped.tasa_cambio_monto) : await tasaActivaBs();
   const enBs = monedaDe(banco.moneda) === 'Bs';
   if (enBs && !(tasaPedido > 0)) throw error(400, 'El pedido no tiene tasa de cambio');
   const inicialUsd = dinero(enBs ? monto / tasaPedido : monto);
-  const total = await totalPedidoUsd(id);
   const pagado = await pagadoUsd(id, tasaPedido);
   const financiado = dinero(total - pagado - inicialUsd);
   if (!(financiado > 0)) throw error(400, 'La inicial ya cubre el total: regístralo como pago normal');
@@ -185,19 +194,24 @@ async function registrarPagoCashea(pedidoId, datos, usuario) {
     const f = new Date(ini.fecha_transaccion);
     if (!Number.isNaN(f.getTime())) fechaTx = f.toISOString();
   }
+  return { id, formaId, bancoId, monto, referencia, fechaTx, enBs, tasaPedido, cuotas, orden, cuenta, financiado, total, inicialUsd };
+}
+
+/** Guarda los dos pagos juntos: quedan los dos o ninguno. */
+async function guardarPagoCashea(datos, usuario) {
+  const { id, formaId, bancoId, monto, referencia, fechaTx, enBs, tasaPedido, cuotas, orden, cuenta, financiado, total, inicialUsd } = datos;
   // En Bs la tasa del pago es la del pedido; en $ o USDT, 1 (así todo el sistema lo lee como dólares)
-  const inicial = (await sql`
+  const [[inicial], [parteCashea]] = await sql.transaction([sql`
     INSERT INTO pagos (pedido_venta_id, forma_pago_id, banco_id, monto, referencia, fecha_transaccion, fecha, tasa, tasa_simbolo,
       usuario, cashea_parte, cashea_cuotas, cashea_orden)
     VALUES (${id}, ${formaId}, ${bancoId}, ${dinero(monto)}, ${referencia}, ${fechaTx}, NOW(),
       ${enBs ? tasaPedido : 1}, ${enBs ? 'VES' : 'USD'}, ${usuario || null}, 'inicial', ${cuotas}, ${orden})
-    RETURNING *`)[0];
-  const parteCashea = (await sql`
+    RETURNING *`, sql`
     INSERT INTO pagos (pedido_venta_id, forma_pago_id, banco_id, monto, referencia, fecha_transaccion, fecha, tasa, tasa_simbolo,
       usuario, cashea_parte, cashea_cuotas, cashea_orden)
     VALUES (${id}, ${cuenta.forma_pago_id}, ${cuenta.banco_id}, ${financiado}, ${orden ? `Orden Cashea ${orden}` : 'Cashea'}, ${fechaTx}, NOW(),
       1, 'USD', ${usuario || null}, 'financiado', ${cuotas}, ${orden})
-    RETURNING *`)[0];
+    RETURNING *`]);
   return { inicial, cashea: parteCashea, total, inicial_usd: inicialUsd, financiado };
 }
 
@@ -552,6 +566,8 @@ module.exports = {
   cuentaCashea,
   totalPedidoUsd,
   registrarPagoCashea,
+  prepararPagoCashea,
+  guardarPagoCashea,
   porCobrar,
   casheaDePedido,
   tarifas,
