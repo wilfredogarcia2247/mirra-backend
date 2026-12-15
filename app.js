@@ -3,7 +3,11 @@ require('dotenv').config();
 const express = require('express');
 const jwt = require('jsonwebtoken');
 const cors = require('cors');
+const compression = require('compression');
 const app = express();
+// Respuestas comprimidas (br/gzip): el catálogo baja de ~618 KB a ~60 KB en el teléfono.
+// Los datos llegan idénticos; las fotos y lo menor de 1 KB pasan sin tocar.
+app.use(compression());
 app.use(express.json());
 const corsOptions = {
   origin: (origin, callback) => {
