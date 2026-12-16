@@ -7,6 +7,7 @@ const { tienePermiso } = require('../services/permisos');
 const { urlFirmada, subirFoto, upload } = require('./imagenes');
 const c = require('../services/contabilidad');
 const costoFrasco = require('../services/costoFrasco');
+const comisionBanco = require('../services/comisionBanco');
 
 const sql = neon(process.env.DATABASE_URL);
 const router = express.Router();
@@ -468,6 +469,18 @@ router.put('/config', manejar(async (req, res) => {
       ON CONFLICT (clave) DO UPDATE SET valor = EXCLUDED.valor, actualizado_en = NOW()`;
   }
   res.json(await c.leerConfig(sql));
+}));
+
+// Porcentaje que cobra Bancamiga por pago móvil, desde una fecha (lo anterior no cambia)
+router.put('/comision-banco', manejar(async (req, res) => {
+  soloVer(req);
+  const pct = num(req.body?.pct);
+  const desde = String(req.body?.desde || '');
+  if (req.body?.pct == null || !Number.isFinite(pct) || pct < 0 || pct > 20) throw falla(400, 'Escribe un porcentaje entre 0 y 20');
+  if (!c.esFecha(desde)) throw falla(400, 'Elige desde qué día');
+  if (desde < comisionBanco.DESDE) throw falla(400, 'La comisión se cuenta desde el 1 de diciembre de 2026');
+  await abierto(desde.slice(0, 7));
+  res.json({ tramos: await comisionBanco.guardarPorcentaje(sql, await c.leerConfig(sql), pct, desde) });
 }));
 
 // ---------------------------------------------------------------------------
