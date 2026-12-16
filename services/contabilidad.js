@@ -10,6 +10,7 @@
 // - Regalías (su costo) y comisiones ganadas por influencers NO restan: son solo datos. Las comisiones
 //   restan cuando se pagan: se toman solas de los pagos registrados en Marketing → Cupones
 //   (influencer_comision_pagos, mes de su fecha_pago; decisión del dueño 2026-12-09). No anotarlas en Otros.
+// - Comisión de Bancamiga (1,5 % de cada pago móvil que entra, desde 2026-12-01): resta sola. Ver services/comisionBanco.js.
 // - Gastos mensuales: una lista fija (plantilla) que se copia cada mes en "pendiente".
 // - Gastos del día a día (MRW, papelería, agua, otros): los anota la tienda uno por uno.
 // - Delivery a clientes: lo paga el cliente como recargo del pedido y sale igual hacia el domiciliario. Se anota en el
@@ -23,6 +24,7 @@
 const { RECOMPRA_CTES, ESTADOS_COMPLETADOS } = require('./clientesFrecuentes');
 const { datosPeriodo, LINEAS_CTE } = require('./reporteComparativo');
 const { recargosDelPeriodo } = require('./recargosPedido');
+const { comisionBanco } = require('./comisionBanco');
 
 const ZONA = 'America/Caracas';
 const MONEDAS = ['USD', 'BS', 'USDT'];
@@ -505,7 +507,10 @@ async function resumenMes(sql, mes) {
     borradosDelMes(sql, mes),
     recargosDelPeriodo(sql, limitesMes(mes).inicio, limitesMes(mes).fin),
   ]);
-  const anterior = await sql`SELECT resumen FROM contab_meses WHERE mes = ${mesAnterior(mes)} AND cerrado = TRUE`;
+  const [anterior, banco] = await Promise.all([
+    sql`SELECT resumen FROM contab_meses WHERE mes = ${mesAnterior(mes)} AND cerrado = TRUE`,
+    comisionBanco(sql, cfg, limitesMes(mes).inicio, limitesMes(mes).fin),
+  ]);
 
   const mensuales = gastos.filter((g) => g.clase === 'mensual');
   const sinPrestamo = mensuales.filter((g) => g.categoria !== 'prestamo');
@@ -528,10 +533,13 @@ async function resumenMes(sql, mes) {
   const comprasTotal = suma(compras);
   const ingresosTotal = suma(ingresos);
   const comisionesPagadasTotal = comisionesPagadas.total;
-  // Todo lo pagado en el mes, mercancía y comisiones pagadas incluidas (regalías y comisiones ganadas no: no sacan dinero)
-  const gastosMes = dinero(mensualesPagados + sueldosPagados + diaTotal + otrosTotal + comprasTotal + comisionesPagadasTotal);
+  // Todo lo pagado en el mes, mercancía, comisiones pagadas y comisión del banco incluidas (regalías y comisiones ganadas no: no sacan dinero)
+  const gastosMes = dinero(mensualesPagados + sueldosPagados + diaTotal + otrosTotal + comprasTotal + comisionesPagadasTotal + banco.total);
   // ¿Quedó anotado a mano en Otros algún pago de comisión? Se contaría dos veces: se avisa en la pantalla.
-  const otrosComision = otros.filter((g) => g.categoria !== 'cashea' && /comisi/i.test(`${g.descripcion || ''} ${g.nota || ''}`) && !/cashea/i.test(`${g.descripcion || ''}`));
+  const textoDe = (g) => `${g.descripcion || ''} ${g.nota || ''}`;
+  const esComisionBanco = (g) => g.categoria !== 'cashea' && /comisi/i.test(textoDe(g)) && /bancamiga|banc(o|aria)\b/i.test(textoDe(g)) && !/cashea|provincial/i.test(textoDe(g));
+  const bancoRepetidas = [...otros, ...dia, ...pagado(sinPrestamo)].filter(esComisionBanco);
+  const otrosComision = otros.filter((g) => g.categoria !== 'cashea' && !esComisionBanco(g) && /comisi/i.test(`${g.descripcion || ''} ${g.nota || ''}`) && !/cashea/i.test(`${g.descripcion || ''}`));
   const gananciaBruta = dinero(ventas.ventas - ventas.costo);
   const teQuedo = dinero(ventas.ventas + recargos.otros + ingresosTotal - gastosMes);
   const prestamoPagado = suma(pagado(prestamo));
@@ -582,6 +590,7 @@ async function resumenMes(sql, mes) {
         otros: otrosTotal,
         mercancia: comprasTotal,
         comisiones: comisionesPagadasTotal,
+        banco: banco.total,
       },
       // Solo datos (no restan): costo de las regalías y comisiones ganadas por influencers en el mes
       regalias_costo: regalias.costo,
@@ -617,6 +626,7 @@ async function resumenMes(sql, mes) {
     sin_costo: ventas.sin_costo,
     regalias,
     comisiones,
+    comision_banco: { ...banco, repetidas: bancoRepetidas.map((g) => ({ id: g.id, descripcion: g.descripcion, monto_usd: g.monto_usd })) },
     comisiones_pagadas: { ...comisionesPagadas, repetidas_en_otros: otrosComision.map((g) => ({ id: g.id, descripcion: g.descripcion, monto_usd: g.monto_usd })) },
     mensuales,
     sueldos,
