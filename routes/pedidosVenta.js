@@ -3201,7 +3201,7 @@ router.delete('/:pedidoId/lineas/:lineaId', async (req, res) => {
 // y completa el pedido. Si la tablet recarga la página, el servidor sigue hasta terminar.
 // Body: { almacen_venta_id, pago?: {...}, ajustes? }
 // POST /api/pedidos-venta/:id/completar-con-cashea -> lo mismo con Cashea. Body: { almacen_venta_id, cashea: { inicial,
-// cuotas, orden } }. Dirección propia a propósito: un servidor sin este cambio responde 404 en vez de completar sin cobrar.
+// cuotas, orden } } (o sin_inicial: true en vez de inicial, por promoción de Cashea). Dirección propia a propósito: un servidor sin este cambio responde 404 en vez de completar sin cobrar.
 // Con Cashea (2026-12-15; antes el panel hacía cada paso por separado): se revisan los datos, se crean las
 // órdenes que falten, se produce, se guardan los dos pagos y se completa. Si falta esencia, no se cobra.
 const cobrarYCompletar = (conCashea) => cobrar(async (req, res) => {
@@ -3287,7 +3287,7 @@ const cobrarYCompletar = (conCashea) => cobrar(async (req, res) => {
     if (pagosCashea) {
       console.error('Cashea: pagos guardados pero el pedido no se completó:', err);
       return res.status(400).json({
-        error: `Los dos pagos quedaron registrados, pero no se pudo completar el pedido: ${err.message}`,
+        error: `El pago con Cashea quedó registrado, pero no se pudo completar el pedido: ${err.message}`,
         pagos_guardados: true,
         ordenes_completadas: ordenesCompletadas
       });

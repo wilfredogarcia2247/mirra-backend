@@ -142,6 +142,7 @@ async function pagadoUsd(pedidoId, tasaPedido) {
 /**
  * datos: { inicial: { banco_id, forma_pago_id, monto, referencia, fecha_transaccion }, cuotas: 3|6, orden }
  * Guarda dos pagos: la inicial (en su banco) y la parte de Cashea (calculada aquí: total − pagado − inicial).
+ * Con { sin_inicial: true } (promoción de Cashea, 2026-12-16) no hay inicial: un solo pago, todo lo financia Cashea.
  */
 async function registrarPagoCashea(pedidoId, datos, usuario) {
   return guardarPagoCashea(await prepararPagoCashea(pedidoId, datos), usuario);
@@ -152,7 +153,8 @@ async function prepararPagoCashea(pedidoId, datos) {
   const id = Number(pedidoId);
   if (!Number.isInteger(id) || id <= 0) throw error(400, 'Pedido inválido');
   const d = datos || {};
-  const ini = d.inicial || {};
+  const sinInicial = d.sin_inicial === true; // a propósito: si solo falta la inicial, se avisa
+  const ini = (!sinInicial && d.inicial) || {};
   const cuotas = Number(d.cuotas);
   if (!CUOTAS.includes(cuotas)) throw error(400, 'Elige en cuántas cuotas paga el cliente (3 o 6)');
   const bancoId = Number(ini.banco_id);
@@ -160,18 +162,20 @@ async function prepararPagoCashea(pedidoId, datos) {
   const monto = num(ini.monto);
   const referencia = String(ini.referencia || '').trim().slice(0, 120);
   const orden = String(d.orden || '').trim().slice(0, 60) || null;
-  if (!Number.isInteger(bancoId) || bancoId <= 0) throw error(400, 'Elige el banco de la inicial');
-  if (!Number.isInteger(formaId) || formaId <= 0) throw error(400, 'Elige la forma de pago de la inicial');
-  if (!(monto > 0)) throw error(400, 'Escribe el monto de la inicial');
-  if (!referencia) throw error(400, 'Escribe la referencia de la inicial');
+  if (!sinInicial) {
+    if (!Number.isInteger(bancoId) || bancoId <= 0) throw error(400, 'Elige el banco de la inicial');
+    if (!Number.isInteger(formaId) || formaId <= 0) throw error(400, 'Elige la forma de pago de la inicial');
+    if (!(monto > 0)) throw error(400, 'Escribe el monto de la inicial');
+    if (!referencia) throw error(400, 'Escribe la referencia de la inicial');
+  }
 
   const [cuenta, pedRows, bancoRows, total] = await Promise.all([
     cuentaCashea(),
     sql`SELECT id, estado, tasa_cambio_monto FROM pedidos_venta WHERE id = ${id}`,
-    sql`SELECT moneda FROM bancos WHERE id = ${bancoId}`,
+    sinInicial ? [] : sql`SELECT moneda FROM bancos WHERE id = ${bancoId}`,
     totalPedidoUsd(id),
   ]);
-  if (bancoId === cuenta.banco_id) throw error(400, 'La inicial va al banco donde la pagó el cliente, no a Cashea');
+  if (!sinInicial && bancoId === cuenta.banco_id) throw error(400, 'La inicial va al banco donde la pagó el cliente, no a Cashea');
 
   const ped = pedRows[0];
   if (!ped) throw error(404, 'Pedido no encontrado');
@@ -179,39 +183,44 @@ async function prepararPagoCashea(pedidoId, datos) {
   if (estado.startsWith('cancel')) throw error(400, 'El pedido está cancelado');
   if (estado.startsWith('complet')) throw error(400, 'El pedido ya está completado');
   const banco = bancoRows[0];
-  if (!banco) throw error(400, 'Banco no encontrado');
+  if (!sinInicial && !banco) throw error(400, 'Banco no encontrado');
 
   const tasaPedido = num(ped.tasa_cambio_monto) > 1 ? num(ped.tasa_cambio_monto) : await tasaActivaBs();
-  const enBs = monedaDe(banco.moneda) === 'Bs';
+  const enBs = !sinInicial && monedaDe(banco.moneda) === 'Bs';
   if (enBs && !(tasaPedido > 0)) throw error(400, 'El pedido no tiene tasa de cambio');
   const inicialUsd = dinero(enBs ? monto / tasaPedido : monto);
   const pagado = await pagadoUsd(id, tasaPedido);
   const financiado = dinero(total - pagado - inicialUsd);
-  if (!(financiado > 0)) throw error(400, 'La inicial ya cubre el total: regístralo como pago normal');
+  if (!(financiado > 0)) throw error(400, sinInicial ? 'El pedido ya está pagado: no queda nada para Cashea' : 'La inicial ya cubre el total: regístralo como pago normal');
 
   let fechaTx = null;
   if (ini.fecha_transaccion) {
     const f = new Date(ini.fecha_transaccion);
     if (!Number.isNaN(f.getTime())) fechaTx = f.toISOString();
   }
-  return { id, formaId, bancoId, monto, referencia, fechaTx, enBs, tasaPedido, cuotas, orden, cuenta, financiado, total, inicialUsd };
+  return { id, sinInicial, formaId, bancoId, monto, referencia, fechaTx, enBs, tasaPedido, cuotas, orden, cuenta, financiado, total, inicialUsd };
 }
 
-/** Guarda los dos pagos juntos: quedan los dos o ninguno. */
+/** Guarda los dos pagos juntos: quedan los dos o ninguno (sin inicial, solo el de Cashea). */
 async function guardarPagoCashea(datos, usuario) {
-  const { id, formaId, bancoId, monto, referencia, fechaTx, enBs, tasaPedido, cuotas, orden, cuenta, financiado, total, inicialUsd } = datos;
+  const { id, sinInicial, formaId, bancoId, monto, referencia, fechaTx, enBs, tasaPedido, cuotas, orden, cuenta, financiado, total, inicialUsd } = datos;
   // En Bs la tasa del pago es la del pedido; en $ o USDT, 1 (así todo el sistema lo lee como dólares)
-  const [[inicial], [parteCashea]] = await sql.transaction([sql`
+  const consultas = [];
+  if (!sinInicial) consultas.push(sql`
     INSERT INTO pagos (pedido_venta_id, forma_pago_id, banco_id, monto, referencia, fecha_transaccion, fecha, tasa, tasa_simbolo,
       usuario, cashea_parte, cashea_cuotas, cashea_orden)
     VALUES (${id}, ${formaId}, ${bancoId}, ${dinero(monto)}, ${referencia}, ${fechaTx}, NOW(),
       ${enBs ? tasaPedido : 1}, ${enBs ? 'VES' : 'USD'}, ${usuario || null}, 'inicial', ${cuotas}, ${orden})
-    RETURNING *`, sql`
+    RETURNING *`);
+  consultas.push(sql`
     INSERT INTO pagos (pedido_venta_id, forma_pago_id, banco_id, monto, referencia, fecha_transaccion, fecha, tasa, tasa_simbolo,
       usuario, cashea_parte, cashea_cuotas, cashea_orden)
     VALUES (${id}, ${cuenta.forma_pago_id}, ${cuenta.banco_id}, ${financiado}, ${orden ? `Orden Cashea ${orden}` : 'Cashea'}, ${fechaTx}, NOW(),
       1, 'USD', ${usuario || null}, 'financiado', ${cuotas}, ${orden})
-    RETURNING *`]);
+    RETURNING *`);
+  const filas = await sql.transaction(consultas);
+  const parteCashea = filas[filas.length - 1][0];
+  const inicial = sinInicial ? null : filas[0][0];
   return { inicial, cashea: parteCashea, total, inicial_usd: inicialUsd, financiado };
 }
 
