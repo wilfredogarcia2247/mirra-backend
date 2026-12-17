@@ -4,6 +4,9 @@
 //
 // - Cuentan también los pagos de pedidos pendientes o cancelados: el banco cobra igual al caer el dinero.
 // - La inicial de Cashea cuenta si entró por pago móvil a Bancamiga; la parte financiada no (va en la cuenta Cashea).
+// - Pagos viejos de Cashea (antes de la pestaña Cashea del 12-12): se anotaban como UN pago móvil por el total del
+//   pedido con "Cashea" en la referencia, pero casi todo lo pagó Cashea, no entró por pago móvil. No cuentan
+//   (decisión del dueño 2026-12-17; la parte de inicial que traían, poca, queda fuera también).
 // - El porcentaje se guarda por tramos en contab_config (clave 'comision_bancamiga'): [{ desde, pct }]. Cambiarlo
 //   desde una fecha no altera lo anterior.
 const { asegurarUsuarioPagos, monedaDe } = require('./pagosLista');
@@ -71,6 +74,7 @@ async function comisionBanco(sql, cfg, inicio, fin) {
       AND b.nombre ILIKE '%bancamiga%'
       AND translate(LOWER(f.nombre), 'ó', 'o') ~ 'pago[[:space:]]*movil'
       AND COALESCE(p.monto, 0) > 0
+      AND NOT (p.cashea_parte IS NULL AND COALESCE(p.referencia, '') ILIKE '%cashea%')
   `, [inicio, fin]);
   return { ...calcular(rows, tramos), pct: vigente };
 }
