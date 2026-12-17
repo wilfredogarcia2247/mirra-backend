@@ -83,8 +83,23 @@ router.get('/lista', requierePermiso('pagos'), async (req, res) => {
   }
 });
 
+// ?pedidos=1,2,3 → solo los pagos de esos pedidos (la lista de Pedidos pide los de su página
+// cada 15 s; traer todos los pagos de la historia en cada vuelta era lo que más gastaba en Neon).
+// Sin ?pedidos responde igual que siempre (todos).
+const MAX_PEDIDOS_FILTRO = 500;
+function leerPedidosFiltro(valor) {
+  if (valor == null) return null;
+  const ids = String(valor)
+    .split(',')
+    .map((x) => Number(x.trim()))
+    .filter((n) => Number.isInteger(n) && n > 0);
+  return [...new Set(ids)].slice(0, MAX_PEDIDOS_FILTRO);
+}
+
 router.get('/', async (req, res) => {
   try {
+    const pedidosFiltro = leerPedidosFiltro(req.query.pedidos);
+    if (pedidosFiltro && pedidosFiltro.length === 0) return res.json([]);
     // Devolver pagos enriquecidos con banco y forma de pago
     const result = await sql`
       SELECT p.*, b.nombre AS banco_nombre, b.moneda AS banco_moneda,
@@ -93,6 +108,7 @@ router.get('/', async (req, res) => {
       LEFT JOIN bancos b ON b.id = p.banco_id
       LEFT JOIN formas_pago f ON f.id = p.forma_pago_id
       LEFT JOIN banco_formas_pago bf ON bf.banco_id = p.banco_id AND bf.forma_pago_id = p.forma_pago_id
+      ${pedidosFiltro ? sql`WHERE p.pedido_venta_id = ANY(${pedidosFiltro}::int[])` : sql``}
       ORDER BY p.fecha DESC
     `;
     const enriched = (result || []).map((r) => ({
