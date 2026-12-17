@@ -6,6 +6,7 @@ const sql = neon(process.env.DATABASE_URL);
 const { getAgotadoProductIds, getFormulaIdsSinEsencia, getQuedanPocosProductIds, getEsenciaCatalogo } = require('../services/productosAgotados');
 const { getCategoriasPorProducto } = require('../services/productoCategorias');
 const { getMasPedidosIds } = require('../services/productosMasPedidos');
+const { catalogoGuardado, mezclado } = require('../services/memoriaCatalogo');
 
 // GET / -> catálogo público de productos
 // Query params opcionales:
@@ -16,11 +17,11 @@ const { getMasPedidosIds } = require('../services/productosMasPedidos');
 //  - incluirOcultos: también los perfumes ocultos de la tienda (con oculto: true)
 //  - quitarAgotados: sin perfumes agotados ni tamaños sin esencia
 function crearCatalogo({ incluirOcultos = false, quitarAgotados = false } = {}) {
-  return async (req, res) => {
-  try {
+  // Arma la lista (consultas a la base). Devuelve el arreglo que se manda a la tienda.
+  const armar = async (query) => {
     // Filtro de visibilidad: la tienda solo ve los visibles; el panel ve todos
     const soloVisibles = incluirOcultos ? sql`` : sql`AND p.visible_en_catalogo IS NOT FALSE`;
-    const { q, includeOutOfStock, limit } = req.query;
+    const { q, includeOutOfStock, limit } = query;
     const hasQ = q && q.toString().trim() !== '';
     const includeOut = includeOutOfStock === 'true';
     const lim = limit && !isNaN(Number(limit)) ? Number(limit) : null;
@@ -68,7 +69,7 @@ function crearCatalogo({ incluirOcultos = false, quitarAgotados = false } = {}) 
           ${lim ? sql`LIMIT ${lim}` : sql``}
         `;
       } else {
-        return res.json([]);
+        return [];
       }
     } else {
       rows = await sql`
@@ -211,7 +212,21 @@ function crearCatalogo({ incluirOcultos = false, quitarAgotados = false } = {}) 
       // Filtrar solo productos que tengan al menos una fórmula (presentación)
       .filter((prod) => Array.isArray(prod.formulas) && prod.formulas.length > 0);
 
-    res.json(enriched);
+    return enriched;
+  };
+
+  return async (req, res) => {
+  try {
+    const { q, includeOutOfStock, limit } = req.query;
+    const hasQ = q && q.toString().trim() !== '';
+    // Tienda sin búsqueda: catálogo guardado en memoria (services/memoriaCatalogo.js), mezclado en cada visita.
+    // El panel (para-pedido) y las búsquedas se arman al momento, como siempre.
+    if (!incluirOcultos && !hasQ) {
+      const clave = `${includeOutOfStock === 'true'}|${limit && !isNaN(Number(limit)) ? Number(limit) : ''}`;
+      const lista = await catalogoGuardado(clave, () => armar(req.query));
+      return res.json(mezclado(lista));
+    }
+    res.json(await armar(req.query));
   } catch (err) {
     console.error('Error en /api/productos/catalogo', err);
     res.status(500).json({ error: err.message });

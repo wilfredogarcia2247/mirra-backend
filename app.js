@@ -9,6 +9,22 @@ const app = express();
 // Los datos llegan idénticos; las fotos y lo menor de 1 KB pasan sin tocar.
 app.use(compression());
 app.use(express.json());
+// El catálogo de la tienda se guarda en memoria (services/memoriaCatalogo.js). Cualquier cambio
+// (POST/PUT/PATCH/DELETE: pedido, pago, producción, precio, foto, ocultar...) lo borra al terminar,
+// también si falló a mitad (pudo cambiar algo). El siguiente visitante recibe uno armado de nuevo.
+const { borrarCatalogo } = require('./services/memoriaCatalogo');
+app.use((req, res, next) => {
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+    res.on('finish', borrarCatalogo);
+    res.on('close', () => {
+      borrarCatalogo();
+      // El teléfono se fue antes de la respuesta (recargó): el servidor puede seguir trabajando
+      // (p. ej. cobrar con Cashea termina solo). Se borra otra vez un poco después.
+      if (!res.writableFinished) setTimeout(borrarCatalogo, 30 * 1000).unref();
+    });
+  }
+  next();
+});
 const corsOptions = {
   origin: (origin, callback) => {
     const allowedOrigins = [
