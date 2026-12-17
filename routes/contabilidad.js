@@ -133,7 +133,7 @@ function fechaTienda(f) {
 }
 function categoriaDia(v) {
   const cat = texto(v, 40);
-  if (!c.CATEGORIAS_DIA.some((x) => x.id === cat)) throw falla(400, 'Elige qué gasto es (MRW, delivery a clientes, papelería, agua u otros)');
+  if (!c.CATEGORIAS_DIA.some((x) => x.id === cat)) throw falla(400, 'Elige qué gasto es (envíos MRW / Zoom, delivery a clientes, papelería, agua u otros)');
   return cat;
 }
 

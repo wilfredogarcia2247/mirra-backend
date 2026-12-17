@@ -12,7 +12,7 @@
 //   (influencer_comision_pagos, mes de su fecha_pago; decisión del dueño 2026-12-09). No anotarlas en Otros.
 // - Comisión de Bancamiga (1,5 % de cada pago móvil que entra, desde 2026-12-01): resta sola. Ver services/comisionBanco.js.
 // - Gastos mensuales: una lista fija (plantilla) que se copia cada mes en "pendiente".
-// - Gastos del día a día (MRW, papelería, agua, otros): los anota la tienda uno por uno.
+// - Gastos del día a día (envíos MRW / Zoom, papelería, agua, otros): los anota la tienda uno por uno.
 // - Delivery a clientes: lo paga el cliente como recargo del pedido y sale igual hacia el domiciliario. Se anota en el
 //   día a día para ver cuánto salió, pero NO resta (decisión del dueño 2026-12-12). Los demás recargos de los pedidos
 //   (bolsa de regalo, etc.) sí suman: ver services/recargosPedido.js.
@@ -39,7 +39,7 @@ const CUENTAS = [
 // Clases de gasto: mensual (de la lista), dia (día a día de la tienda), compra (mercancía), otro (otro gasto).
 const CLASES = ['mensual', 'dia', 'compra', 'otro'];
 const CATEGORIAS_DIA = [
-  { id: 'mrw', nombre: 'Delivery a MRW' },
+  { id: 'mrw', nombre: 'Envíos (MRW / Zoom)' }, // id 'mrw' se queda: ya hay gastos guardados así
   { id: 'delivery', nombre: 'Delivery a clientes', no_resta: true },
   { id: 'papeleria', nombre: 'Papelería' },
   { id: 'agua', nombre: 'Agua' },
