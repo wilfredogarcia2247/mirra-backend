@@ -419,7 +419,7 @@ router.post('/', async (req, res) => {
                COALESCE(pv.costo_unitario, prod.costo) AS costo,
                pv.orden_produccion_id,
                COALESCE(pv.produccion_creada, FALSE) AS produccion_creada,
-               prod.image_url,
+               prod.ficha->'fotos'->>'huele' AS foto_huele,
                (COALESCE(op.produced_total,0) >= pv.cantidad) AS produccion_completada
         FROM pedido_venta_productos pv
         LEFT JOIN productos prod ON prod.id = pv.producto_id
@@ -449,7 +449,7 @@ router.post('/', async (req, res) => {
           producto_nombre: item.producto_nombre,
           precio_venta: isNaN(precio) ? null : precio,
           costo: costo,
-          image_url: item.image_url,
+          image_url: item.foto_huele || null, // nunca la foto vieja (frasco original de la marca)
           subtotal,
         };
       });
