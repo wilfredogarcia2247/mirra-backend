@@ -3,10 +3,11 @@ const router = express.Router();
 const { neon } = require('@neondatabase/serverless');
 const sql = neon(process.env.DATABASE_URL);
 const { snapshotPaidOrderCommission } = require('../services/influencerCommissionSnapshots');
-const { requierePermiso } = require('../services/permisos');
+const { requierePermiso, tienePermiso } = require('../services/permisos');
 const { listarPagos, asegurarUsuarioPagos } = require('../services/pagosLista');
 const { usuarioActual } = require('../services/movimientosInventario');
 const cashea = require('../services/cashea');
+const { corregirPago, correccionesDePedido } = require('../services/corregirPago');
 
 function validarPago(body) {
   if (!body.pedido_venta_id || isNaN(Number(body.pedido_venta_id)))
@@ -17,6 +18,34 @@ function validarPago(body) {
   if (!body.monto || isNaN(Number(body.monto))) return 'Monto requerido';
   return null;
 }
+
+// Corregir un pago ya anotado (permiso "pagos_editar"; también en pedidos completados). services/corregirPago.js
+router.put('/:id/corregir', async (req, res) => {
+  try {
+    if (!(await tienePermiso(req.user, 'pagos_editar'))) return res.status(403).json({ error: 'No tienes permiso para corregir pagos' });
+    const r = await corregirPago(req.params.id, req.body || {}, usuarioActual());
+    if (r.pedido_venta_id) {
+      try { await snapshotPaidOrderCommission(r.pedido_venta_id, sql); } catch (e) { console.error('Comisión tras corregir pago:', e && e.message); }
+    }
+    return res.json(r);
+  } catch (err) {
+    if (err && (err.status === 400 || err.status === 404)) return res.status(err.status).json({ error: err.message });
+    console.error('Error corrigiendo pago:', err && err.message ? err.message : err);
+    return res.status(500).json({ error: 'Error corrigiendo el pago' });
+  }
+});
+
+// Historial de correcciones de los pagos de un pedido
+router.get('/correcciones/pedido/:id', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ error: 'ID inválido' });
+  try {
+    return res.json(await correccionesDePedido(id));
+  } catch (err) {
+    console.error('Error leyendo correcciones de pagos:', err && err.message ? err.message : err);
+    return res.status(500).json({ error: 'Error leyendo correcciones' });
+  }
+});
 
 // Cashea: lo que debe, por semana (Finanzas → Pagos → "Por cobrar a Cashea")
 router.get('/cashea', requierePermiso('pagos'), async (req, res) => {
