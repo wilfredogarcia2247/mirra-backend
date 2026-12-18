@@ -7,6 +7,7 @@ const { sendTextMessage, formatOrderSuccessMessage } = require('../services/waha
 const { resolveClienteFromBody } = require('./clientes');
 const { snapshotPaidOrderCommission } = require('../services/influencerCommissionSnapshots');
 const { buildDailySalesClose } = require('../services/dailySalesClose');
+const { cuadreDelDia } = require('../services/cuadreDiario');
 const { buildDeliveryReport } = require('../services/deliveryReport');
 const { normalizarEntregaAdmin } = require('../services/entregaPedido');
 const { ensureSucursalesTable } = require('../services/sucursales');
@@ -988,6 +989,13 @@ router.get('/cierre-diario', requierePermiso('rep_cierre_diario'), async (req, r
     `;
     const close = buildDailySalesClose(rows, ajustesMap, fecha);
     close.pedidos_historicos_sin_fecha_completado = Number(historyRows?.[0]?.cantidad || 0);
+    // Cuadre de cobros (services/cuadreDiario.js): si falla, el cierre se muestra igual
+    try {
+      close.cuadre = await cuadreDelDia(sql, fecha);
+    } catch (errCuadre) {
+      console.error('Error en el cuadre del cierre diario:', errCuadre && errCuadre.message ? errCuadre.message : errCuadre);
+      close.cuadre = null;
+    }
     return res.json(close);
   } catch (err) {
     console.error('Error generando cierre diario:', err && err.message ? err.message : err);

@@ -8,6 +8,7 @@ const { urlFirmada, subirFoto, upload } = require('./imagenes');
 const c = require('../services/contabilidad');
 const costoFrasco = require('../services/costoFrasco');
 const comisionBanco = require('../services/comisionBanco');
+const cuadreDiario = require('../services/cuadreDiario');
 
 const sql = neon(process.env.DATABASE_URL);
 const router = express.Router();
@@ -159,6 +160,15 @@ router.post('/gastos', manejar(async (req, res) => {
       ${texto(b.nota, 500)}, ${req.contab.usuarioId}, ${req.contab.usuarioId})
     RETURNING id`;
   res.status(201).json(await leerGasto(rows[0].id));
+}));
+
+// Deliverys del día (desde el Cierre diario): los anota de una vez como gasto "Delivery a clientes" (no resta).
+// Misma regla de fechas que un gasto del día a día: la tienda, hasta DIAS_ATRAS_TIENDA días atrás.
+router.post('/deliverys-del-dia', manejar(async (req, res) => {
+  const b = req.body || {};
+  const fecha = req.contab.ver ? (c.esFecha(b.fecha) ? b.fecha : c.hoy()) : fechaTienda(b.fecha);
+  await abierto(fecha.slice(0, 7));
+  res.status(201).json(await cuadreDiario.anotarDeliverys(sql, fecha, req.contab.usuarioId));
 }));
 
 router.put('/gastos/:id', manejar(async (req, res) => {
