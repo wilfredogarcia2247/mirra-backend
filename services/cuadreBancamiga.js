@@ -2,7 +2,10 @@
 //
 // La tienda descarga "Movimientos" de la banca en línea: un .xls que en realidad es una tabla HTML
 // (Nro., Fecha dd/mm/aa, Referencia completa, Concepto, Débito, Crédito, Saldo; cada pago móvil de otro banco
-// trae su comisión en la fila siguiente). El navegador lee la tabla y manda las filas; el archivo no se guarda.
+// trae su comisión en la fila siguiente). El navegador lee la tabla y manda las filas. Desde 2026-12-18 los
+// movimientos se guardan por día en `bancamiga_movimientos` (decisión del dueño): al volver al cierre de ese día
+// la comparación sale sola, en cualquier aparato, y se recalcula con los pagos de ese momento. Subir otra vez el
+// mismo archivo (o uno que comparte días) no repite nada.
 //
 // Se compara con los pagos de Bancamiga anotados en el panel (pago móvil o transferencia; no efectivo, no los
 // pagos viejos de Cashea con "cashea" en la referencia). El panel suele guardar solo los últimos dígitos de la
@@ -82,7 +85,87 @@ function referenciasDe(texto) {
 const casaConAlguna = (banco, refs) => refs.some((r) => mismaReferencia(banco, r));
 
 async function compararBancamiga(sql, filas) {
+  return compararMovimientos(sql, leerMovimientos(filas));
+}
+
+let tablaLista = false;
+async function asegurarMovimientosBancamiga(sql) {
+  if (tablaLista) return;
+  await sql`CREATE TABLE IF NOT EXISTS bancamiga_movimientos (
+    id SERIAL PRIMARY KEY,
+    fecha DATE NOT NULL,
+    referencia TEXT NOT NULL DEFAULT '',
+    concepto TEXT NOT NULL DEFAULT '',
+    debito NUMERIC(14,2) NOT NULL DEFAULT 0,
+    credito NUMERIC(14,2) NOT NULL DEFAULT 0,
+    repeticion INTEGER NOT NULL DEFAULT 1,
+    subido_por TEXT,
+    subido_en TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`;
+  // Un movimiento = fecha + referencia + concepto + montos; "repeticion" separa dos filas idénticas del mismo día
+  await sql`CREATE UNIQUE INDEX IF NOT EXISTS bancamiga_movimientos_unico
+    ON bancamiga_movimientos (fecha, referencia, concepto, debito, credito, repeticion)`;
+  tablaLista = true;
+}
+
+/** Guarda los movimientos del archivo; los que ya estaban no se repiten. Devuelve cuántos eran nuevos. */
+async function guardarMovimientos(sql, movimientos, usuario) {
+  await asegurarMovimientosBancamiga(sql);
+  const vistos = new Map();
+  const filas = movimientos.map((m) => {
+    const clave = [m.fecha, m.referencia, m.concepto, m.debito, m.credito].join('|');
+    const n = (vistos.get(clave) || 0) + 1;
+    vistos.set(clave, n);
+    return { ...m, repeticion: n };
+  });
+  const col = (k) => filas.map((f) => f[k]);
+  const nuevos = await sql.query(`
+    INSERT INTO bancamiga_movimientos (fecha, referencia, concepto, debito, credito, repeticion, subido_por)
+    SELECT f, r, c, d, cr, n, $7
+    FROM unnest($1::date[], $2::text[], $3::text[], $4::numeric[], $5::numeric[], $6::int[]) AS t(f, r, c, d, cr, n)
+    ON CONFLICT (fecha, referencia, concepto, debito, credito, repeticion) DO NOTHING
+    RETURNING id`, [col('fecha'), col('referencia'), col('concepto'), col('debito'), col('credito'), col('repeticion'), usuario || null]);
+  return nuevos.length;
+}
+
+/** Movimientos guardados de unos días (en el formato de leerMovimientos) y quién los subió por última vez. */
+async function movimientosGuardados(sql, desde, hasta) {
+  await asegurarMovimientosBancamiga(sql);
+  const filas = await sql.query(`
+    SELECT to_char(fecha, 'YYYY-MM-DD') AS fecha, referencia, concepto, debito, credito
+    FROM bancamiga_movimientos WHERE fecha BETWEEN $1::date AND $2::date ORDER BY fecha, id`, [desde, hasta]);
+  if (!filas.length) return { movimientos: [], subido: null };
+  const [u] = await sql.query(`
+    SELECT subido_por, to_char(subido_en AT TIME ZONE '${ZONA}', 'YYYY-MM-DD HH24:MI') AS subido_en
+    FROM bancamiga_movimientos WHERE fecha BETWEEN $1::date AND $2::date ORDER BY subido_en DESC, id DESC LIMIT 1`, [desde, hasta]);
+  return {
+    movimientos: filas.map((f) => ({ ...f, debito: dinero(f.debito), credito: dinero(f.credito) })),
+    subido: u ? { por: u.subido_por || null, en: u.subido_en } : null,
+  };
+}
+
+/** Sube el archivo: guarda sus movimientos y compara. Si el archivo trae el día del cierre, compara solo ese día
+ *  (igual que al volver a entrar); si no, compara los días del archivo. */
+async function subirYComparar(sql, filas, fechaCierre, usuario) {
   const movimientos = leerMovimientos(filas);
+  const nuevos = await guardarMovimientos(sql, movimientos, usuario);
+  const dia = /^\d{4}-\d{2}-\d{2}$/.test(String(fechaCierre || '')) ? fechaCierre : null;
+  const delDia = dia && movimientos.some((m) => m.fecha === dia);
+  const dias = movimientos.map((m) => m.fecha).sort();
+  const g = delDia ? await movimientosGuardados(sql, dia, dia) : await movimientosGuardados(sql, dias[0], dias[dias.length - 1]);
+  const r = await compararMovimientos(sql, g.movimientos);
+  return { ...r, guardado: { nuevos, total_archivo: movimientos.length, subido: g.subido } };
+}
+
+/** Al abrir el cierre de un día: la comparación con lo guardado, o null si ese día no tiene movimientos. */
+async function compararGuardado(sql, fecha) {
+  const g = await movimientosGuardados(sql, fecha, fecha);
+  if (!g.movimientos.length) return null;
+  const r = await compararMovimientos(sql, g.movimientos);
+  return { ...r, guardado: { nuevos: 0, total_archivo: g.movimientos.length, subido: g.subido } };
+}
+
+async function compararMovimientos(sql, movimientos) {
   const entradas = movimientos.map((m, i) => ({ ...m, i })).filter((m) => m.credito > 0);
   const comisionesBanco = movimientos.filter((m) => m.debito > 0 && /comision/.test(limpiar(m.concepto)));
   const otrasSalidas = movimientos.filter((m) => m.debito > 0 && !/comision/.test(limpiar(m.concepto)));
@@ -249,4 +332,4 @@ async function compararBancamiga(sql, filas) {
   };
 }
 
-module.exports = { compararBancamiga, leerMovimientos, leerMonto, leerFecha, mismaReferencia, referenciasDe };
+module.exports = { compararBancamiga, compararMovimientos, subirYComparar, compararGuardado, asegurarMovimientosBancamiga, leerMovimientos, leerMonto, leerFecha, mismaReferencia, referenciasDe };

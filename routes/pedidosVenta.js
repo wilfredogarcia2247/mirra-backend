@@ -8,7 +8,7 @@ const { resolveClienteFromBody } = require('./clientes');
 const { snapshotPaidOrderCommission } = require('../services/influencerCommissionSnapshots');
 const { buildDailySalesClose } = require('../services/dailySalesClose');
 const { cuadreDelDia } = require('../services/cuadreDiario');
-const { compararBancamiga } = require('../services/cuadreBancamiga');
+const { subirYComparar, compararGuardado } = require('../services/cuadreBancamiga');
 const { asegurarPorCobrar } = require('../services/porCobrar');
 const { datosMensajeCierre } = require('../services/mensajeCierre');
 const { buildDeliveryReport } = require('../services/deliveryReport');
@@ -1045,10 +1045,23 @@ router.post('/cierre-diario/banco', requierePermiso('rep_cierre_diario'), async 
   try {
     const filas = Array.isArray(req.body?.filas) ? req.body.filas.slice(0, 5000) : null;
     if (!filas) return res.status(400).json({ error: 'Sube el archivo de movimientos de Bancamiga' });
-    return res.json(await compararBancamiga(sql, filas));
+    const fecha = typeof req.body?.fecha === 'string' ? req.body.fecha.trim() : '';
+    return res.json(await subirYComparar(sql, filas, fecha, usuarioActual()));
   } catch (err) {
     if (err && err.status === 400) return res.status(400).json({ error: err.message });
     console.error('Error comparando con Bancamiga:', err && err.message ? err.message : err);
+    return res.status(500).json({ error: 'Error comparando con el banco' });
+  }
+});
+
+// Movimientos de Bancamiga ya guardados de un día (null si ese día no se ha subido archivo)
+router.get('/cierre-diario/banco', requierePermiso('rep_cierre_diario'), async (req, res) => {
+  try {
+    const fecha = typeof req.query.fecha === 'string' ? req.query.fecha.trim() : '';
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) return res.status(400).json({ error: 'Fecha inválida' });
+    return res.json({ resultado: await compararGuardado(sql, fecha) });
+  } catch (err) {
+    console.error('Error leyendo movimientos de Bancamiga:', err && err.message ? err.message : err);
     return res.status(500).json({ error: 'Error comparando con el banco' });
   }
 });

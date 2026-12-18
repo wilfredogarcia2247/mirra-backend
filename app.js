@@ -210,7 +210,7 @@ app.use('/api/inventario', authMiddleware, cambiosConPermiso(['productos', 'alma
 app.use('/api/pedidos-venta', authMiddleware, cambiosConPermiso(['pedidos'], (req) => (/^\/\d+\/(pagos|pago-cashea)\/?$/.test(req.path) ? ['pagos'] : /^\/cierre-diario\/banco\/?$/.test(req.path) ? ['rep_cierre_diario'] : [])), ocultarCostos({ excepto: SIN_TOCAR_REPORTES }), require('./routes/pedidosVenta'));
 app.use('/api/bancos', authMiddleware, cambiosConPermiso(['bancos']), require('./routes/bancos'));
 app.use('/api/formas-pago', authMiddleware, cambiosConPermiso(['bancos']), require('./routes/formasPago'));
-app.use('/api/pagos', authMiddleware, cambiosConPermiso(['pedidos', 'pagos']), require('./routes/pagos'));
+app.use('/api/pagos', authMiddleware, cambiosConPermiso(['pedidos', 'pagos'], (req) => (/^\/\d+\/corregir\/?$/.test(req.path) ? ['pagos_editar'] : [])), require('./routes/pagos'));
 // Contabilidad: gastos y resultado del mes (permisos contabilidad / gastos_registrar)
 app.use('/api/contabilidad', authMiddleware, require('./routes/contabilidad'));
 app.use('/api/cupones', authMiddleware, require('./routes/cupones'));
