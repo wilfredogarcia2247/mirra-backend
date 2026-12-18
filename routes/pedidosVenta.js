@@ -8,6 +8,7 @@ const { resolveClienteFromBody } = require('./clientes');
 const { snapshotPaidOrderCommission } = require('../services/influencerCommissionSnapshots');
 const { buildDailySalesClose } = require('../services/dailySalesClose');
 const { cuadreDelDia } = require('../services/cuadreDiario');
+const { compararBancamiga } = require('../services/cuadreBancamiga');
 const { buildDeliveryReport } = require('../services/deliveryReport');
 const { normalizarEntregaAdmin } = require('../services/entregaPedido');
 const { ensureSucursalesTable } = require('../services/sucursales');
@@ -1000,6 +1001,20 @@ router.get('/cierre-diario', requierePermiso('rep_cierre_diario'), async (req, r
   } catch (err) {
     console.error('Error generando cierre diario:', err && err.message ? err.message : err);
     return res.status(500).json({ error: 'Error generando el cierre diario' });
+  }
+});
+
+// Cierre diario → comparar con los movimientos de Bancamiga (services/cuadreBancamiga.js).
+// El navegador lee el archivo del banco y manda solo las filas de la tabla; no se guarda nada.
+router.post('/cierre-diario/banco', requierePermiso('rep_cierre_diario'), async (req, res) => {
+  try {
+    const filas = Array.isArray(req.body?.filas) ? req.body.filas.slice(0, 5000) : null;
+    if (!filas) return res.status(400).json({ error: 'Sube el archivo de movimientos de Bancamiga' });
+    return res.json(await compararBancamiga(sql, filas));
+  } catch (err) {
+    if (err && err.status === 400) return res.status(400).json({ error: err.message });
+    console.error('Error comparando con Bancamiga:', err && err.message ? err.message : err);
+    return res.status(500).json({ error: 'Error comparando con el banco' });
   }
 });
 
