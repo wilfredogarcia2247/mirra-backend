@@ -21,6 +21,7 @@
 //   (el mes de su jueves), aunque se pague después.
 // - Todo se lleva en $: Bs se pasa con la tasa BCV activa; USDT = $ 1:1.
 
+const { asegurarPorCobrar } = require('./porCobrar');
 const { RECOMPRA_CTES, ESTADOS_COMPLETADOS } = require('./clientesFrecuentes');
 const { datosPeriodo, LINEAS_CTE } = require('./reporteComparativo');
 const { recargosDelPeriodo } = require('./recargosPedido');
@@ -314,9 +315,10 @@ async function ventasDelMes(sql, mes) {
   };
 }
 
-/** Costo de las regalías (completados sin pago) del mes. */
+/** Costo de las regalías (completados sin pago y no marcados "por cobrar") del mes. */
 async function regaliasDelMes(sql, mes) {
   const { inicio, fin } = limitesMes(mes);
+  await asegurarPorCobrar(sql);
   const rows = await sql.query(`
     SELECT COUNT(DISTINCT pv.id)::int AS pedidos,
       COALESCE(SUM(COALESCE(pvp.cantidad, 0)), 0) AS unidades,
@@ -326,6 +328,7 @@ async function regaliasDelMes(sql, mes) {
     LEFT JOIN formulas f ON f.id = pvp.formula_id
     WHERE LOWER(TRIM(COALESCE(pv.estado, ''))) = ANY($1)
       AND NOT EXISTS (SELECT 1 FROM pagos pg WHERE pg.pedido_venta_id = pv.id AND COALESCE(pg.monto, 0) > 0)
+      AND NOT COALESCE(pv.por_cobrar, FALSE)
       AND COALESCE(pv.completado_en, pv.fecha) >= $2::date
       AND COALESCE(pv.completado_en, pv.fecha) < $3::date + INTERVAL '1 day'
   `, [ESTADOS_COMPLETADOS, inicio, fin]);

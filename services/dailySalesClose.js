@@ -138,23 +138,25 @@ function buildCore(rows, adjustmentsByOrder, date) {
 // Un pedido completado sin ningún pago registrado es una regalía: no cuenta como venta
 // (así el cierre cuadra con el dinero que entró), pero se muestra aparte con lo que salió.
 // Solo se toma como regalía si la consulta dice tiene_pago === false.
+// Desde 2026-12-18: si el pedido está marcado "por cobrar" (services/porCobrar.js) no es regalía: va en
+// "Cuentas por cobrar" hasta que se pague.
 function esRegalia(row) {
-  return Boolean(row) && row.tiene_pago === false;
+  return Boolean(row) && row.tiene_pago === false && row.por_cobrar !== true;
+}
+function esPorCobrar(row) {
+  return Boolean(row) && row.tiene_pago === false && row.por_cobrar === true;
 }
 
-function buildDailySalesClose(rows, adjustmentsByOrder, date) {
-  const ventas = (rows || []).filter((row) => !esRegalia(row));
-  const regaliasRows = (rows || []).filter(esRegalia);
-  const close = buildCore(ventas, adjustmentsByOrder, date);
-  const regalias = buildCore(regaliasRows, adjustmentsByOrder, date);
-  close.regalias = {
-    cantidad_pedidos: regalias.cantidad_pedidos,
-    unidades: roundCurrency(regalias.presentaciones.reduce((sum, p) => sum + p.unidades, 0)),
-    // Lo que habrían valido a precio de venta (solo referencia, no se suma a las ventas)
-    valor_usd: regalias.resumen.total_usd,
-    valor_bs: regalias.resumen.total_bs,
-    presentaciones: regalias.presentaciones,
-    pedidos: regalias.pedidos.map((order) => ({
+/** Resumen corto de un grupo aparte (regalías o por cobrar): unidades, valor y pedidos. */
+function grupoAparte(rows, adjustmentsByOrder, date) {
+  const g = buildCore(rows, adjustmentsByOrder, date);
+  return {
+    cantidad_pedidos: g.cantidad_pedidos,
+    unidades: roundCurrency(g.presentaciones.reduce((sum, p) => sum + p.unidades, 0)),
+    valor_usd: g.resumen.total_usd,
+    valor_bs: g.resumen.total_bs,
+    presentaciones: g.presentaciones,
+    pedidos: g.pedidos.map((order) => ({
       id: order.id,
       fecha: order.fecha,
       cliente: order.cliente,
@@ -163,7 +165,16 @@ function buildDailySalesClose(rows, adjustmentsByOrder, date) {
       valor_bs: order.total_bs,
     })),
   };
+}
+
+function buildDailySalesClose(rows, adjustmentsByOrder, date) {
+  const ventas = (rows || []).filter((row) => row.tiene_pago !== false);
+  const close = buildCore(ventas, adjustmentsByOrder, date);
+  // Regalías: lo que habrían valido a precio de venta (solo referencia, no se suma a las ventas)
+  close.regalias = grupoAparte((rows || []).filter(esRegalia), adjustmentsByOrder, date);
+  // Entregados por cobrar ese día (sin pago todavía): tampoco son venta hasta que paguen
+  close.por_cobrar = grupoAparte((rows || []).filter(esPorCobrar), adjustmentsByOrder, date);
   return close;
 }
 
-module.exports = { buildDailySalesClose, esRegalia, getPresentation, roundCurrency };
+module.exports = { buildDailySalesClose, esRegalia, esPorCobrar, getPresentation, roundCurrency };
