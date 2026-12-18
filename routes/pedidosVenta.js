@@ -7,6 +7,10 @@ const { sendTextMessage, formatOrderSuccessMessage } = require('../services/waha
 const { resolveClienteFromBody } = require('./clientes');
 const { snapshotPaidOrderCommission } = require('../services/influencerCommissionSnapshots');
 const { buildDailySalesClose } = require('../services/dailySalesClose');
+const { cuadreDelDia } = require('../services/cuadreDiario');
+const { compararBancamiga } = require('../services/cuadreBancamiga');
+const { asegurarPorCobrar } = require('../services/porCobrar');
+const { datosMensajeCierre } = require('../services/mensajeCierre');
 const { buildDeliveryReport } = require('../services/deliveryReport');
 const { normalizarEntregaAdmin } = require('../services/entregaPedido');
 const { ensureSucursalesTable } = require('../services/sucursales');
@@ -950,6 +954,7 @@ router.get('/cierre-diario', requierePermiso('rep_cierre_diario'), async (req, r
   try {
     await ensureFechaCompletadoColumn();
     await asegurarEsquemaDescuentoMayor();
+    await asegurarPorCobrar(sql);
     const estadosCompletados = ['completado', 'completada', 'completa', 'finalizado', 'finalizada', 'entregado', 'pagado', 'terminado'];
     const qStart = Date.now();
     const rows = await sql`
@@ -966,8 +971,9 @@ router.get('/cierre-diario', requierePermiso('rep_cierre_diario'), async (req, r
         pvp.cantidad,
         COALESCE(pvp.precio_venta, prod.precio_venta, 0) AS precio_venta,
         COALESCE(NULLIF(pvp.formula_nombre, ''), NULLIF(pvp.nombre_producto, ''), prod.nombre, '') AS presentacion_nombre,
-        -- Sin ningún pago = regalía: va aparte y no suma a las ventas del día
-        EXISTS (SELECT 1 FROM pagos pg WHERE pg.pedido_venta_id = pv.id AND COALESCE(pg.monto, 0) > 0) AS tiene_pago
+        -- Sin ningún pago = regalía (o "por cobrar" si está marcado): va aparte y no suma a las ventas del día
+        EXISTS (SELECT 1 FROM pagos pg WHERE pg.pedido_venta_id = pv.id AND COALESCE(pg.monto, 0) > 0) AS tiene_pago,
+        COALESCE(pv.por_cobrar, FALSE) AS por_cobrar
       FROM pedidos_venta pv
       LEFT JOIN pedido_venta_productos pvp ON pvp.pedido_venta_id = pv.id
       LEFT JOIN productos prod ON prod.id = pvp.producto_id
@@ -988,10 +994,62 @@ router.get('/cierre-diario', requierePermiso('rep_cierre_diario'), async (req, r
     `;
     const close = buildDailySalesClose(rows, ajustesMap, fecha);
     close.pedidos_historicos_sin_fecha_completado = Number(historyRows?.[0]?.cantidad || 0);
+    // Cuadre de cobros (services/cuadreDiario.js): si falla, el cierre se muestra igual
+    try {
+      close.cuadre = await cuadreDelDia(sql, fecha);
+    } catch (errCuadre) {
+      console.error('Error en el cuadre del cierre diario:', errCuadre && errCuadre.message ? errCuadre.message : errCuadre);
+      close.cuadre = null;
+    }
+    // Números para "Copiar cierre para WhatsApp" (services/mensajeCierre.js)
+    try {
+      close.mensaje = await datosMensajeCierre(sql, fecha, close, close.cuadre);
+    } catch (errMensaje) {
+      console.error('Error armando el mensaje del cierre:', errMensaje && errMensaje.message ? errMensaje.message : errMensaje);
+      close.mensaje = null;
+    }
     return res.json(close);
   } catch (err) {
     console.error('Error generando cierre diario:', err && err.message ? err.message : err);
     return res.status(500).json({ error: 'Error generando el cierre diario' });
+  }
+});
+
+// Marcar un pedido "por cobrar" (entregado sin pago; lo paga después) o volverlo regalía (services/porCobrar.js).
+// Solo cambia la marca: ni stock, ni pagos, ni estado.
+router.patch('/:id/por-cobrar', async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Pedido inválido' });
+  if (typeof req.body?.por_cobrar !== 'boolean') return res.status(400).json({ error: 'Indica si queda por cobrar (sí o no)' });
+  try {
+    await asegurarPorCobrar(sql);
+    const quien = req.user?.email || null;
+    const rows = await sql`
+      UPDATE pedidos_venta
+      SET por_cobrar = ${req.body.por_cobrar},
+          por_cobrar_por = ${req.body.por_cobrar ? quien : null},
+          por_cobrar_en = CASE WHEN ${req.body.por_cobrar}::boolean THEN (NOW() AT TIME ZONE 'America/Caracas') ELSE NULL END
+      WHERE id = ${id} AND LOWER(TRIM(COALESCE(estado, ''))) <> 'cancelado'
+      RETURNING id, por_cobrar`;
+    if (!rows.length) return res.status(404).json({ error: 'Pedido no encontrado o cancelado' });
+    return res.json(rows[0]);
+  } catch (err) {
+    console.error('Error marcando por cobrar:', err && err.message ? err.message : err);
+    return res.status(500).json({ error: 'No se pudo cambiar el pedido' });
+  }
+});
+
+// Cierre diario → comparar con los movimientos de Bancamiga (services/cuadreBancamiga.js).
+// El navegador lee el archivo del banco y manda solo las filas de la tabla; no se guarda nada.
+router.post('/cierre-diario/banco', requierePermiso('rep_cierre_diario'), async (req, res) => {
+  try {
+    const filas = Array.isArray(req.body?.filas) ? req.body.filas.slice(0, 5000) : null;
+    if (!filas) return res.status(400).json({ error: 'Sube el archivo de movimientos de Bancamiga' });
+    return res.json(await compararBancamiga(sql, filas));
+  } catch (err) {
+    if (err && err.status === 400) return res.status(400).json({ error: err.message });
+    console.error('Error comparando con Bancamiga:', err && err.message ? err.message : err);
+    return res.status(500).json({ error: 'Error comparando con el banco' });
   }
 });
 
@@ -1005,6 +1063,7 @@ router.get('/reportes-resumen', (req, res, next) => {
     const fechaInicio = typeof req.query.fecha_inicio === 'string' ? req.query.fecha_inicio.trim() : '';
     const fechaFin = typeof req.query.fecha_fin === 'string' ? req.query.fecha_fin.trim() : '';
     await asegurarEsquemaDescuentoMayor();
+    await asegurarPorCobrar(sql);
     const qStart = Date.now();
     const rows = await sql`
       SELECT
@@ -1018,7 +1077,8 @@ router.get('/reportes-resumen', (req, res, next) => {
         COALESCE(pvp.nombre_producto, prod.nombre) AS nombre_producto,
         pvp.formula_nombre,
         COALESCE(pvp.precio_venta, prod.precio_venta, 0) AS precio_venta,
-        EXISTS (SELECT 1 FROM pagos pg WHERE pg.pedido_venta_id = pv.id AND COALESCE(pg.monto, 0) > 0) AS tiene_pago
+        EXISTS (SELECT 1 FROM pagos pg WHERE pg.pedido_venta_id = pv.id AND COALESCE(pg.monto, 0) > 0) AS tiene_pago,
+        COALESCE(pv.por_cobrar, FALSE) AS por_cobrar
       FROM pedidos_venta pv
       LEFT JOIN pedido_venta_productos pvp ON pvp.pedido_venta_id = pv.id
       LEFT JOIN productos prod ON prod.id = pvp.producto_id
@@ -1038,7 +1098,8 @@ router.get('/reportes-resumen', (req, res, next) => {
           descuento_cupon: Number(row.descuento_cupon || 0),
           descuento_mayor: Number(row.descuento_mayor || 0),
           // Completado sin ningún pago: los reportes de ventas lo muestran como regalía, no como venta
-          regalia: ESTADOS_COMPLETADOS.includes(String(row.estado || '').trim().toLowerCase()) && row.tiene_pago === false,
+          // (salvo que esté marcado "por cobrar": ese no es regalía)
+          regalia: ESTADOS_COMPLETADOS.includes(String(row.estado || '').trim().toLowerCase()) && row.tiene_pago === false && row.por_cobrar !== true,
           productos: [],
           total: 0,
         });
