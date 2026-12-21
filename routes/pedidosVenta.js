@@ -10,7 +10,16 @@ const { buildDailySalesClose } = require('../services/dailySalesClose');
 const { cuadreDelDia } = require('../services/cuadreDiario');
 const { subirYComparar, compararGuardado } = require('../services/cuadreBancamiga');
 const { asegurarPorCobrar } = require('../services/porCobrar');
-const { asegurarRegalia, avisoSinCobro, avisoConPagos, avisoCambioPerfumes } = require('../services/cobroPrimero');
+const { asegurarRegalia, avisoSinCobro, avisoConPagos, avisoCambioPerfumes, gruposCobroPendientes } = require('../services/cobroPrimero');
+
+// Lista de Pedidos: a cada pendiente se le pone su grupo de cobro (Por cobrar / Por producir) para la etiqueta
+function ponerGrupoCobro(pedidos, grupos) {
+  for (const p of pedidos) {
+    const g = grupos.get(Number(p.id));
+    p.grupo_cobro = g ? g.grupo : null;
+    p.detalle_cobro = g ? g.detalle : null;
+  }
+}
 const { datosMensajeCierre } = require('../services/mensajeCierre');
 const { buildDeliveryReport } = require('../services/deliveryReport');
 const { normalizarEntregaAdmin } = require('../services/entregaPedido');
@@ -687,6 +696,15 @@ router.get('/stats', async (req, res) => {
     });
     result.Total = total;
 
+    // Partes de Pendiente: Por cobrar y Por producir (cobrar primero, producir después)
+    try {
+      const grupos = await gruposCobroPendientes(sql);
+      result.PorCobrar = 0; result.PorProducir = 0;
+      for (const g of grupos.values()) { if (g.grupo === 'por_producir') result.PorProducir += 1; else result.PorCobrar += 1; }
+    } catch (error) {
+      console.warn('Error contando Por cobrar / Por producir:', error.message || error);
+    }
+
     // Totales de descuentos aplicados por cupón
     try {
       const cupones = await sql`
@@ -839,6 +857,9 @@ router.get('/buscar', async (req, res) => {
     const pedidos = Array.from(map.values());
     await attachAjustesToPedidos(pedidos);
     await attachCuponesToPedidos(pedidos);
+    if (pedidos.some((p) => String(p.estado || '').trim().toLowerCase() === 'pendiente')) {
+      try { ponerGrupoCobro(pedidos, await gruposCobroPendientes(sql)); } catch (e) { console.warn('grupo de cobro:', e.message); }
+    }
     res.json(pedidos);
   } catch (err) {
     console.error('Error en búsqueda de pedidos:', err);
@@ -858,6 +879,15 @@ router.get('/paginated', async (req, res) => {
     const conCuponRaw = typeof req.query.con_cupon === 'string' ? req.query.con_cupon.trim().toLowerCase() : '';
     const conCupon = conCuponRaw === 'true' || conCuponRaw === '1' || conCuponRaw === 'si';
 
+    // Filtro por cobro (partes de Pendiente): cobro=por_cobrar | por_producir
+    const cobroRaw = typeof req.query.cobro === 'string' ? req.query.cobro.trim().toLowerCase() : '';
+    const cobro = ['por_cobrar', 'por_producir'].includes(cobroRaw) ? cobroRaw : '';
+    // Si el cálculo falla, la lista sale igual (sin etiquetas); solo el filtro necesita los grupos
+    let grupos = new Map();
+    try { grupos = await gruposCobroPendientes(sql); } catch (e) { if (cobro) throw e; console.warn('grupo de cobro:', e.message); }
+    const idsCobro = cobro ? [...grupos].filter(([, g]) => g.grupo === cobro).map(([id]) => id) : [];
+    const filtroCobro = cobro ? sql`AND id = ANY(${idsCobro})` : sql``;
+
     // Condiciones compuestas: solo se agregan las que aplican
     const filtroEstado = estadoFilter ? sql`AND LOWER(COALESCE(estado, '')) = ${estadoFilter}` : sql``;
     const filtroCupon = conCupon ? sql`AND cupon_codigo IS NOT NULL` : sql``;
@@ -865,7 +895,7 @@ router.get('/paginated', async (req, res) => {
     const countStart = Date.now();
     const countResult = await sql`
       SELECT COUNT(*) FROM pedidos_venta
-      WHERE TRUE ${filtroEstado} ${filtroCupon}
+      WHERE TRUE ${filtroEstado} ${filtroCupon} ${filtroCobro}
     `;
     logQueryTime('pedidosVenta.paginated.count', countStart);
     const total = parseInt(countResult[0].count);
@@ -875,7 +905,7 @@ router.get('/paginated', async (req, res) => {
     const rows = await sql`
       WITH selected AS (
         SELECT * FROM pedidos_venta
-        WHERE TRUE ${filtroEstado} ${filtroCupon}
+        WHERE TRUE ${filtroEstado} ${filtroCupon} ${filtroCobro}
         ORDER BY id DESC LIMIT ${limit} OFFSET ${offset}
       )
       SELECT
@@ -942,6 +972,7 @@ router.get('/paginated', async (req, res) => {
     const pedidosConDetalle = Array.from(map.values());
     await attachAjustesToPedidos(pedidosConDetalle);
     await attachCuponesToPedidos(pedidosConDetalle);
+    ponerGrupoCobro(pedidosConDetalle, grupos);
     res.json({
       data: pedidosConDetalle,
       total,

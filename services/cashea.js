@@ -575,6 +575,7 @@ module.exports = {
   cuentaCashea,
   totalPedidoUsd,
   pagadoUsd,
+  pagoEnUsd,
   registrarPagoCashea,
   prepararPagoCashea,
   guardarPagoCashea,
