@@ -2,7 +2,8 @@ const express = require('express');
 const router = express.Router();
 const { neon } = require('@neondatabase/serverless');
 const sql = neon(process.env.DATABASE_URL);
-const { producirOrden } = require('../services/producirOrden');
+const { producirOrden, avisoPedidoCerrado } = require('../services/producirOrden');
+const { avisoSinCobro, pedidoDeOrden } = require('../services/cobroPrimero');
 
 function validarOrden(body) {
   if (!body.producto_terminado_id || isNaN(Number(body.producto_terminado_id)))
@@ -278,6 +279,11 @@ router.post('/', async (req, res) => {
   if (error) return res.status(400).json({ error });
   try {
     const { producto_terminado_id, cantidad, formula_id, estado, pedido_venta_id } = req.body;
+    const cerrado = await avisoPedidoCerrado(sql, { pedidoId: Number(pedido_venta_id) || null });
+    if (cerrado) return res.status(400).json({ error: cerrado });
+    // Cobrar primero (services/cobroPrimero.js): se produce con el pedido pagado o marcado
+    const sinCobro = await avisoSinCobro(sql, Number(pedido_venta_id) || null);
+    if (sinCobro) return res.status(400).json({ error: sinCobro });
     const result = await sql`
       INSERT INTO ordenes_produccion (producto_terminado_id, cantidad, formula_id, estado, fecha, pedido_venta_id)
       VALUES (${producto_terminado_id}, ${cantidad}, ${formula_id}, ${estado}, NOW(), ${pedido_venta_id || null}) RETURNING *
@@ -305,6 +311,10 @@ router.post('/:id/completar', async (req, res) => {
     ]);
     if (!orden) return res.status(404).json({ error: 'Orden no encontrada' });
     if (orden.estado === 'Completada') return res.status(400).json({ error: 'Orden ya está completada' });
+    const cerrado = await avisoPedidoCerrado(sql, { ordenId });
+    if (cerrado) return res.status(400).json({ error: cerrado });
+    const sinCobro = await avisoSinCobro(sql, await pedidoDeOrden(sql, ordenId));
+    if (sinCobro) return res.status(400).json({ error: sinCobro });
     if (!destino) return res.status(404).json({ error: 'Almacén destino no encontrado' });
     if (destino.es_materia_prima === true)
       return res.status(400).json({ error: 'El almacén destino no puede ser marcado como materia prima' });

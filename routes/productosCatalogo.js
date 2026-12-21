@@ -8,6 +8,12 @@ const { getCategoriasPorProducto } = require('../services/productoCategorias');
 const { getMasPedidosIds } = require('../services/productosMasPedidos');
 const { catalogoGuardado, mezclado } = require('../services/memoriaCatalogo');
 
+// Foto que puede ver cualquiera: la "Huele a" de la ficha revisada (nunca la foto vieja con el frasco original)
+function fotoPublica(ficha) {
+  const huele = fichaPublica(ficha)?.fotos?.huele;
+  return typeof huele === 'string' && /^https?:\/\//i.test(huele) ? huele : null;
+}
+
 // GET / -> catálogo público de productos
 // Query params opcionales:
 //  - q: texto a buscar en el nombre o en el nombre Mirra de la ficha (LIKE)
@@ -198,7 +204,10 @@ function crearCatalogo({ incluirOcultos = false, quitarAgotados = false } = {}) 
         esencia_disponible_g: esencia.porProducto.get(Number(p.id)) ?? null,
         mas_pedido: masPedidos.has(Number(p.id)),
         formulas: formulasPorProducto[p.id] || [],
-        image_url: p.image_url,
+        // Tienda (pública): nunca la foto vieja (muchas muestran el frasco original de la marca, y por eso
+        // Google Ads suspendió la cuenta). Va la foto "Huele a" de la ficha, o nada (la tienda usa el frasco Mirra).
+        // El panel (para-pedido, con sesión) sigue recibiendo la foto de siempre.
+        image_url: incluirOcultos ? p.image_url : fotoPublica(p.ficha),
         categoria,
         categorias: categoriasPorProducto[Number(p.id)] || (categoria ? [categoria] : []),
         marca,
@@ -243,3 +252,4 @@ paraPedido.get('/', crearCatalogo({ incluirOcultos: true, quitarAgotados: true }
 
 module.exports = router;
 module.exports.paraPedido = paraPedido;
+module.exports.fotoPublica = fotoPublica;

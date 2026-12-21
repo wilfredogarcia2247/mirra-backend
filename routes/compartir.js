@@ -87,13 +87,11 @@ async function paginaCompartir(req, res) {
     const descripcion = partes.join(' · ').replace(' · Agotado', ' Agotado') || 'Perfumes inspirados en las grandes fragancias.';
     // Foto: si la ficha tiene la foto "Huele a", una foto armada de 1200 × 630 con el texto encima
     // (/p/<id>/foto.jpg; ?v= cambia si cambia algo, para que WhatsApp no se quede con una vieja).
-    // Si no, la foto de siempre. WhatsApp a veces no muestra fotos con http: se pide siempre por https.
+    // Si no, el logo. WhatsApp a veces no muestra fotos con http: se pide siempre por https.
     const armada = datosFoto(p, ficha);
     const imagen = armada
       ? `${TIENDA_URL}/p/${id}/foto.jpg?v=${versionFoto(armada)}`
-      : /^https?:\/\//i.test(p.image_url || '')
-        ? p.image_url.replace(/^http:\/\//i, 'https://')
-        : `${TIENDA_URL}/logo.png`;
+      : `${TIENDA_URL}/logo.png`; // nunca la foto vieja (muestra el frasco original de la marca)
     const enlace = `${TIENDA_URL}/p/${escapar(req.params.slug)}`;
     // Dirección oficial para Google: la página del perfume en la tienda (/perfume/<nombre>-<id>, la entrega
     // servidor-tienda.mjs del front). A las personas se las sigue llevando a /?producto=<id>.

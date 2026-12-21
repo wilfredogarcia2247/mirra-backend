@@ -10,6 +10,16 @@ const { buildDailySalesClose } = require('../services/dailySalesClose');
 const { cuadreDelDia } = require('../services/cuadreDiario');
 const { subirYComparar, compararGuardado } = require('../services/cuadreBancamiga');
 const { asegurarPorCobrar } = require('../services/porCobrar');
+const { asegurarRegalia, avisoSinCobro, avisoConPagos, avisoCambioPerfumes, gruposCobroPendientes } = require('../services/cobroPrimero');
+
+// Lista de Pedidos: a cada pendiente se le pone su grupo de cobro (Por cobrar / Por producir) para la etiqueta
+function ponerGrupoCobro(pedidos, grupos) {
+  for (const p of pedidos) {
+    const g = grupos.get(Number(p.id));
+    p.grupo_cobro = g ? g.grupo : null;
+    p.detalle_cobro = g ? g.detalle : null;
+  }
+}
 const { datosMensajeCierre } = require('../services/mensajeCierre');
 const { buildDeliveryReport } = require('../services/deliveryReport');
 const { normalizarEntregaAdmin } = require('../services/entregaPedido');
@@ -43,7 +53,7 @@ const {
 const { usuarioActual } = require('../services/movimientosInventario');
 const { asegurarUsuarioPagos, monedaDe } = require('../services/pagosLista');
 const cashea = require('../services/cashea');
-const { producirOrden, crearOrdenesFaltantes, crearOrdenDeLinea } = require('../services/producirOrden');
+const { producirOrden, crearOrdenesFaltantes, crearOrdenDeLinea, avisoPedidoCerrado } = require('../services/producirOrden');
 const { vigilarApartado } = require('../services/esenciaApartada');
 
 // Pedidos que se están cobrando en este momento: si recargan la página y vuelven a cobrar mientras el primer
@@ -481,6 +491,7 @@ async function getComponentesForLine(productoId, formulaId, formulaNombre, produ
 router.get('/', async (req, res) => {
   try {
     const qStart = Date.now();
+    await asegurarColumnaSet(); // la columna del Set puede no existir aún en una base nueva
     const rows = await sql`
       SELECT
         p.*,
@@ -495,6 +506,7 @@ router.get('/', async (req, res) => {
         COALESCE(pv.costo_unitario, prod.costo) AS costo,
         pv.orden_produccion_id,
         COALESCE(pv.produccion_creada, FALSE) AS produccion_creada,
+        pv.set_etiqueta,
         prod.image_url,
         (COALESCE(op.produced_total,0) >= pv.cantidad) AS produccion_completada
       FROM pedidos_venta p
@@ -527,6 +539,7 @@ router.get('/', async (req, res) => {
         formula_nombre: row.formula_nombre || null,
         orden_produccion_id: row.orden_produccion_id || null,
         produccion_creada: !!row.produccion_creada,
+        set_etiqueta: row.set_etiqueta || null, // Set toda ocasión (para verlo en el panel)
         cantidad,
         producto_nombre: row.producto_nombre,
         produccion_completada: !!row.produccion_completada,
@@ -683,6 +696,15 @@ router.get('/stats', async (req, res) => {
     });
     result.Total = total;
 
+    // Partes de Pendiente: Por cobrar y Por producir (cobrar primero, producir después)
+    try {
+      const grupos = await gruposCobroPendientes(sql);
+      result.PorCobrar = 0; result.PorProducir = 0;
+      for (const g of grupos.values()) { if (g.grupo === 'por_producir') result.PorProducir += 1; else result.PorCobrar += 1; }
+    } catch (error) {
+      console.warn('Error contando Por cobrar / Por producir:', error.message || error);
+    }
+
     // Totales de descuentos aplicados por cupón
     try {
       const cupones = await sql`
@@ -761,6 +783,7 @@ router.get('/buscar', async (req, res) => {
     const idBuscado = /^\d+$/.test(term) && term.length <= 9 ? Number(term) : -1;
 
     const qStart = Date.now();
+    await asegurarColumnaSet(); // la columna del Set puede no existir aún en una base nueva
     const rows = await sql`
       WITH selected AS (
         SELECT * FROM pedidos_venta
@@ -787,6 +810,7 @@ router.get('/buscar', async (req, res) => {
         COALESCE(pv.costo_unitario, prod.costo) AS costo,
         pv.orden_produccion_id,
         COALESCE(pv.produccion_creada, FALSE) AS produccion_creada,
+        pv.set_etiqueta,
         prod.image_url,
         (COALESCE(op.produced_total,0) >= pv.cantidad) AS produccion_completada
       FROM selected s
@@ -819,6 +843,7 @@ router.get('/buscar', async (req, res) => {
         formula_nombre: row.formula_nombre || null,
         orden_produccion_id: row.orden_produccion_id || null,
         produccion_creada: !!row.produccion_creada,
+        set_etiqueta: row.set_etiqueta || null, // Set toda ocasión (para verlo en el panel)
         cantidad,
         producto_nombre: row.producto_nombre,
         produccion_completada: !!row.produccion_completada,
@@ -832,6 +857,9 @@ router.get('/buscar', async (req, res) => {
     const pedidos = Array.from(map.values());
     await attachAjustesToPedidos(pedidos);
     await attachCuponesToPedidos(pedidos);
+    if (pedidos.some((p) => String(p.estado || '').trim().toLowerCase() === 'pendiente')) {
+      try { ponerGrupoCobro(pedidos, await gruposCobroPendientes(sql)); } catch (e) { console.warn('grupo de cobro:', e.message); }
+    }
     res.json(pedidos);
   } catch (err) {
     console.error('Error en búsqueda de pedidos:', err);
@@ -851,6 +879,15 @@ router.get('/paginated', async (req, res) => {
     const conCuponRaw = typeof req.query.con_cupon === 'string' ? req.query.con_cupon.trim().toLowerCase() : '';
     const conCupon = conCuponRaw === 'true' || conCuponRaw === '1' || conCuponRaw === 'si';
 
+    // Filtro por cobro (partes de Pendiente): cobro=por_cobrar | por_producir
+    const cobroRaw = typeof req.query.cobro === 'string' ? req.query.cobro.trim().toLowerCase() : '';
+    const cobro = ['por_cobrar', 'por_producir'].includes(cobroRaw) ? cobroRaw : '';
+    // Si el cálculo falla, la lista sale igual (sin etiquetas); solo el filtro necesita los grupos
+    let grupos = new Map();
+    try { grupos = await gruposCobroPendientes(sql); } catch (e) { if (cobro) throw e; console.warn('grupo de cobro:', e.message); }
+    const idsCobro = cobro ? [...grupos].filter(([, g]) => g.grupo === cobro).map(([id]) => id) : [];
+    const filtroCobro = cobro ? sql`AND id = ANY(${idsCobro})` : sql``;
+
     // Condiciones compuestas: solo se agregan las que aplican
     const filtroEstado = estadoFilter ? sql`AND LOWER(COALESCE(estado, '')) = ${estadoFilter}` : sql``;
     const filtroCupon = conCupon ? sql`AND cupon_codigo IS NOT NULL` : sql``;
@@ -858,16 +895,17 @@ router.get('/paginated', async (req, res) => {
     const countStart = Date.now();
     const countResult = await sql`
       SELECT COUNT(*) FROM pedidos_venta
-      WHERE TRUE ${filtroEstado} ${filtroCupon}
+      WHERE TRUE ${filtroEstado} ${filtroCupon} ${filtroCobro}
     `;
     logQueryTime('pedidosVenta.paginated.count', countStart);
     const total = parseInt(countResult[0].count);
 
     const pageStart = Date.now();
+    await asegurarColumnaSet(); // la columna del Set puede no existir aún en una base nueva
     const rows = await sql`
       WITH selected AS (
         SELECT * FROM pedidos_venta
-        WHERE TRUE ${filtroEstado} ${filtroCupon}
+        WHERE TRUE ${filtroEstado} ${filtroCupon} ${filtroCobro}
         ORDER BY id DESC LIMIT ${limit} OFFSET ${offset}
       )
       SELECT
@@ -883,6 +921,7 @@ router.get('/paginated', async (req, res) => {
         COALESCE(pv.costo_unitario, prod.costo) AS costo,
         pv.orden_produccion_id,
         COALESCE(pv.produccion_creada, FALSE) AS produccion_creada,
+        pv.set_etiqueta,
         prod.image_url,
         (COALESCE(op.produced_total,0) >= pv.cantidad) AS produccion_completada
       FROM selected s
@@ -919,6 +958,7 @@ router.get('/paginated', async (req, res) => {
         formula_nombre: row.formula_nombre || null,
         orden_produccion_id: row.orden_produccion_id || null,
         produccion_creada: !!row.produccion_creada,
+        set_etiqueta: row.set_etiqueta || null, // Set toda ocasión (para verlo en el panel)
         cantidad,
         producto_nombre: row.producto_nombre,
         produccion_completada: !!row.produccion_completada,
@@ -932,6 +972,7 @@ router.get('/paginated', async (req, res) => {
     const pedidosConDetalle = Array.from(map.values());
     await attachAjustesToPedidos(pedidosConDetalle);
     await attachCuponesToPedidos(pedidosConDetalle);
+    ponerGrupoCobro(pedidosConDetalle, grupos);
     res.json({
       data: pedidosConDetalle,
       total,
@@ -1022,15 +1063,16 @@ router.patch('/:id/por-cobrar', async (req, res) => {
   if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Pedido inválido' });
   if (typeof req.body?.por_cobrar !== 'boolean') return res.status(400).json({ error: 'Indica si queda por cobrar (sí o no)' });
   try {
-    await asegurarPorCobrar(sql);
+    await asegurarRegalia(sql);
     const quien = req.user?.email || null;
     const rows = await sql`
       UPDATE pedidos_venta
       SET por_cobrar = ${req.body.por_cobrar},
           por_cobrar_por = ${req.body.por_cobrar ? quien : null},
-          por_cobrar_en = CASE WHEN ${req.body.por_cobrar}::boolean THEN (NOW() AT TIME ZONE 'America/Caracas') ELSE NULL END
+          por_cobrar_en = CASE WHEN ${req.body.por_cobrar}::boolean THEN (NOW() AT TIME ZONE 'America/Caracas') ELSE NULL END,
+          regalia = NOT ${req.body.por_cobrar}::boolean
       WHERE id = ${id} AND LOWER(TRIM(COALESCE(estado, ''))) <> 'cancelado'
-      RETURNING id, por_cobrar`;
+      RETURNING id, por_cobrar, regalia`;
     if (!rows.length) return res.status(404).json({ error: 'Pedido no encontrado o cancelado' });
     return res.json(rows[0]);
   } catch (err) {
@@ -1873,6 +1915,11 @@ router.post('/:id/completar', cobrar(async (req, res) => {
   const pagoError = validarPagoObj(pago);
   if (pagoError) return res.status(400).json({ error: pagoError });
   try {
+    // Cobrar primero (services/cobroPrimero.js): sin pago nuevo, el pedido debe estar pagado o marcado
+    if (!pago) {
+      const sinCobro = await avisoSinCobro(sql, pedidoId);
+      if (sinCobro) return res.status(400).json({ error: sinCobro });
+    }
     const hasAjustes = Object.prototype.hasOwnProperty.call(body, 'ajustes');
     const options = {};
     if (pago) options.pago = pago;
@@ -1911,6 +1958,11 @@ router.post('/:id/finalizar', cobrar(async (req, res) => {
   const pagoError = validarPagoObj(pago);
   if (pagoError) return res.status(400).json({ error: pagoError });
   try {
+    // Cobrar primero (services/cobroPrimero.js): sin pago nuevo, el pedido debe estar pagado o marcado
+    if (!pago) {
+      const sinCobro = await avisoSinCobro(sql, pedidoId);
+      if (sinCobro) return res.status(400).json({ error: sinCobro });
+    }
     const hasAjustes = Object.prototype.hasOwnProperty.call(body, 'ajustes');
     const options = {};
     if (pago) options.pago = pago;
@@ -1948,6 +2000,10 @@ router.post('/:id/pagos', async (req, res) => {
       if (!pedidoRows || pedidoRows.length === 0) {
         await sql`ROLLBACK`;
         return res.status(404).json({ error: 'Pedido no encontrado' });
+      }
+      if (/^cancel/i.test(String(pedidoRows[0].estado || '').trim())) {
+        await sql`ROLLBACK`;
+        return res.status(400).json({ error: 'El pedido está cancelado: actívalo primero para registrar el pago' });
       }
 
       // Asegurar existencia de tabla pagos de forma defensiva
@@ -2064,6 +2120,10 @@ router.post('/:id/items', async (req, res) => {
 
   if (!Array.isArray(productos) || productos.length === 0)
     return res.status(400).json({ error: 'Productos requeridos' });
+  try {
+    const conPagos = await avisoCambioPerfumes(sql, pedidoId);
+    if (conPagos) return res.status(409).json({ error: conPagos });
+  } catch (e) { return res.status(500).json({ error: 'No se pudo revisar el pedido' }); }
 
   // validar formato básico de las líneas
   for (const p of productos) {
@@ -2242,6 +2302,8 @@ router.put('/:id/descuento-mayor', async (req, res) => {
     return res.status(400).json({ error: 'Indica si el descuento al mayor se aplica (true) o se quita (false)' });
   }
   try {
+    const conPagos = await avisoConPagos(sql, Number(req.params.id), 'cambiar el descuento al mayor');
+    if (conPagos) return res.status(409).json({ error: conPagos });
     const resultado = await cambiarDescuentoMayorPedido(req.params.id, req.body.aplicar);
     if (!resultado.ok) return res.status(resultado.status || 400).json({ error: resultado.error });
     const { ok, ...datos } = resultado;
@@ -2468,6 +2530,10 @@ router.delete('/:id/cupon', async (req, res) => {
 router.put('/:id/ajustes', async (req, res) => {
   const pedidoId = Number(req.params.id);
   if (isNaN(pedidoId)) return res.status(400).json({ error: 'ID inválido' });
+  try {
+    const conPagos = await avisoConPagos(sql, pedidoId, 'cambiar descuentos ni recargos');
+    if (conPagos) return res.status(409).json({ error: conPagos });
+  } catch (e) { return res.status(500).json({ error: 'No se pudo revisar el pedido' }); }
 
   let ajustesSanitizados;
   try {
@@ -2700,6 +2766,8 @@ router.put('/:id/status', async (req, res) => {
 
     // Cancelado u otros estados: actualizar sin efectos secundarios
     if (estado === 'Cancelado') {
+      const conPagos = await avisoConPagos(sql, pedidoId, 'cancelar');
+      if (conPagos) return res.status(409).json({ error: conPagos });
       const anotarSoltado = await vigilarApartado(pedidoId);
       await sql`UPDATE pedidos_venta SET estado = 'Cancelado' WHERE id = ${pedidoId}`;
       await revertirUsoCupon(pedidoId);
@@ -2736,6 +2804,12 @@ router.post('/:id/cancelar', cobrar(async (req, res) => {
     if (pedido.estado === 'Cancelado') {
       await sql`ROLLBACK`;
       return res.status(409).json({ error: 'Este pedido ya estaba cancelado' });
+    }
+    // Con pagos no se cancela: se hace una devolución (decisión del dueño 2026-12-21)
+    const conPagos = await avisoConPagos(sql, pedidoId, 'cancelar');
+    if (conPagos) {
+      await sql`ROLLBACK`;
+      return res.status(409).json({ error: conPagos });
     }
 
     // La esencia que el pedido apartaba sin producir queda libre: se anota para Movimientos
@@ -3155,6 +3229,10 @@ router.post('/:pedidoId/lineas/:lineaId/ordenes-produccion', async (req, res) =>
       sql`SELECT * FROM pedido_venta_productos WHERE id = ${lineaId} AND pedido_venta_id = ${pedidoId}`,
     ]);
     if (!pedidoRows.length) return res.status(404).json({ error: 'Pedido no encontrado' });
+    const cerrado = await avisoPedidoCerrado(sql, { pedidoId });
+    if (cerrado) return res.status(400).json({ error: cerrado });
+    const sinCobro = await avisoSinCobro(sql, pedidoId);
+    if (sinCobro) return res.status(400).json({ error: sinCobro });
     const linea = lineaRows[0];
     if (!linea) return res.status(404).json({ error: 'Línea de pedido no encontrada' });
     if (!linea.formula_id) return res.status(400).json({ error: 'La línea no tiene formula_id asociada' });
@@ -3187,6 +3265,11 @@ router.delete('/:pedidoId/lineas/:lineaId', async (req, res) => {
     if (pedido.estado === 'Completado' || pedido.estado === 'Cancelado') {
       await sql`ROLLBACK`;
       return res.status(400).json({ error: `No se pueden eliminar líneas de un pedido con estado ${pedido.estado}` });
+    }
+    const conPagos = await avisoCambioPerfumes(sql, pedidoId);
+    if (conPagos) {
+      await sql`ROLLBACK`;
+      return res.status(409).json({ error: conPagos });
     }
 
     const lineaRows = await sql`SELECT * FROM pedido_venta_productos WHERE id = ${lineaId} AND pedido_venta_id = ${pedidoId} FOR UPDATE`;
@@ -3304,6 +3387,11 @@ const cobrarYCompletar = (conCashea) => cobrar(async (req, res) => {
     ]);
     if (!pedidoRows.length) return res.status(404).json({ error: 'Pedido no encontrado' });
     if (pedidoRows[0].estado === 'Completado') return res.status(400).json({ error: 'Pedido ya está completado' });
+    if (/^cancel/i.test(String(pedidoRows[0].estado || '').trim())) return res.status(400).json({ error: 'El pedido está cancelado' });
+    if (!pago && !conCashea) {
+      const sinCobro = await avisoSinCobro(sql, pedidoId);
+      if (sinCobro) return res.status(400).json({ error: sinCobro });
+    }
     if (!dest.length) return res.status(400).json({ error: `Almacén destino ${almacen_venta_id} no encontrado` });
     if (dest[0].es_materia_prima === true) {
       return res.status(400).json({ error: 'El almacén destino no puede ser marcado como materia prima' });

@@ -2,7 +2,9 @@
 // también en pedidos completados. Se cambia banco, forma de pago, referencia, monto y día; NO se borran pagos.
 // Cada corrección guarda un motivo y cómo estaba antes y después en `pagos_correcciones` (se crea sola).
 //
-// - La parte que financió Cashea no se corrige aquí (está en los depósitos de Cashea); la inicial sí.
+// - La parte que financió Cashea solo admite cambiar el DÍA (2026-12-21, decisión del dueño): de ese día salen la semana
+//   del depósito y la 2.ª parte. Al cambiar el día de la inicial, la parte financiada del mismo pedido se mueve con ella.
+//   Si esa parte ya está en un depósito marcado ("Llegó el depósito"), no se mueve: hay que deshacer el depósito primero.
 // - La cuenta "Cashea" no se puede elegir (es solo para lo financiado).
 // - Si el banco nuevo es de otra moneda, el monto se escribe en la moneda nueva y la tasa se ajusta:
 //   a $ → tasa 1; a Bs → la tasa que ya tenía el pago (si era de Bs), si no la del pedido, si no la activa.
@@ -66,6 +68,50 @@ function leerMonto(v) {
   return Number(s);
 }
 
+/** SET de fecha y fecha_transaccion a otro día conservando la hora (en hora de Venezuela). `p` = parámetro del día. */
+const moverDia = (p) => `
+        fecha = ((${p}::date + (fecha AT TIME ZONE 'UTC' AT TIME ZONE '${ZONA}')::time) AT TIME ZONE '${ZONA}') AT TIME ZONE 'UTC',
+        fecha_transaccion = CASE WHEN fecha_transaccion IS NULL THEN NULL
+          ELSE ((${p}::date + (fecha_transaccion AT TIME ZONE 'UTC' AT TIME ZONE '${ZONA}')::time) AT TIME ZONE '${ZONA}') AT TIME ZONE 'UTC' END`;
+
+/** Partes financiadas por Cashea de un pedido (con los datos de `leerPago`). */
+async function financiadosDe(pedidoId) {
+  const filas = await sql`SELECT id FROM pagos WHERE pedido_venta_id = ${pedidoId} AND cashea_parte = 'financiado' ORDER BY id`;
+  return (await Promise.all(filas.map((f) => leerPago(f.id)))).filter(Boolean);
+}
+
+/** No se mueve una parte que ya está en un depósito de Cashea marcado como llegado. */
+async function exigirSinDeposito(pagoIds) {
+  const [{ hay }] = await sql`SELECT to_regclass('cashea_depositos') IS NOT NULL AS hay`;
+  if (!hay) return;
+  const ids = pagoIds.map(String);
+  const filas = await sql`
+    SELECT d.id, to_char(d.fecha, 'DD/MM/YYYY') AS fecha FROM cashea_depositos d
+    WHERE d.borrado_en IS NULL AND EXISTS (
+      SELECT 1 FROM jsonb_array_elements_text(COALESCE(d.partes, '[]'::jsonb)) k WHERE split_part(k, ':', 1) = ANY(${ids})
+    ) LIMIT 1`;
+  if (filas.length) {
+    throw falla(`La parte de Cashea ya está en el depósito del ${filas[0].fecha}. Deshaz ese depósito en Finanzas → Pagos → Por cobrar a Cashea y vuelve a corregir.`, 409);
+  }
+}
+
+/** Parte financiada por Cashea: solo se cambia el día (de él salen la semana del depósito y la 2.ª parte). */
+async function corregirDiaFinanciado(antes, body, motivo, usuario) {
+  const dia = String(body?.dia ?? '').trim();
+  if (!FECHA.test(dia)) throw falla('Día inválido');
+  const [{ hoy }] = await sql.query(`SELECT to_char((NOW() AT TIME ZONE '${ZONA}')::date, 'YYYY-MM-DD') AS hoy`);
+  if (dia > hoy) throw falla('El día del pago no puede ser después de hoy');
+  if (dia === antes.dia) throw falla('No cambiaste nada (en la parte de Cashea solo se cambia el día)');
+  await exigirSinDeposito([antes.id]);
+  const despues = { ...foto(antes), dia };
+  await sql.transaction([
+    sql.query(`UPDATE pagos SET ${moverDia('$2')} WHERE id = $1`, [antes.id, dia]),
+    sql`INSERT INTO pagos_correcciones (pago_id, pedido_venta_id, antes, despues, motivo, usuario)
+      VALUES (${antes.id}, ${antes.pedido_venta_id}, ${JSON.stringify(foto(antes))}::jsonb, ${JSON.stringify(despues)}::jsonb, ${motivo}, ${usuario || null})`,
+  ]);
+  return { ok: true, pago_id: antes.id, pedido_venta_id: antes.pedido_venta_id, antes: foto(antes), despues, cashea_movidos: [] };
+}
+
 async function corregirPago(pagoId, body, usuario) {
   const id = Number(pagoId);
   if (!Number.isInteger(id) || id < 1) throw falla('Pago inválido');
@@ -73,11 +119,12 @@ async function corregirPago(pagoId, body, usuario) {
   await asegurarCorrecciones();
   const antes = await leerPago(id);
   if (!antes) throw falla('Pago no encontrado', 404);
-  if (antes.cashea_parte === 'financiado') throw falla('La parte que financió Cashea no se corrige aquí: está en los depósitos de Cashea');
 
   const motivo = String(body?.motivo ?? '').trim();
   if (motivo.length < 3) throw falla('Escribe el motivo de la corrección');
   if (motivo.length > 300) throw falla('El motivo es muy largo (máximo 300 letras)');
+
+  if (antes.cashea_parte === 'financiado') return corregirDiaFinanciado(antes, body, motivo, usuario);
 
   const bancoId = Number(body?.banco_id);
   const formaId = Number(body?.forma_pago_id);
@@ -129,22 +176,29 @@ async function corregirPago(pagoId, body, usuario) {
     banco_id: bancoId, banco: banco.nombre, forma_pago_id: formaId, forma: forma.nombre,
     monto, moneda: monedaNueva, referencia, dia,
   };
-  // Una sola transacción real de Neon: el pago y su historial van juntos
+  // La parte financiada de Cashea va con la inicial: si cambia el día de la inicial, se mueve también
+  const financiados = (cambiaDia && antes.cashea_parte === 'inicial') ? await financiadosDe(antes.pedido_venta_id) : [];
+  if (financiados.length) await exigirSinDeposito(financiados.map((f) => f.id));
+
+  // Una sola transacción real de Neon: el pago, la parte de Cashea y su historial van juntos
   await sql.transaction([
     sql.query(`
       UPDATE pagos SET banco_id = $2, forma_pago_id = $3, monto = $4, referencia = $5, tasa = $6, tasa_simbolo = $7
-        ${cambiaDia ? `,
-        fecha = (($8::date + (fecha AT TIME ZONE 'UTC' AT TIME ZONE '${ZONA}')::time) AT TIME ZONE '${ZONA}') AT TIME ZONE 'UTC',
-        fecha_transaccion = CASE WHEN fecha_transaccion IS NULL THEN NULL
-          ELSE (($8::date + (fecha_transaccion AT TIME ZONE 'UTC' AT TIME ZONE '${ZONA}')::time) AT TIME ZONE '${ZONA}') AT TIME ZONE 'UTC' END` : ''}
+        ${cambiaDia ? `, ${moverDia('$8')}` : ''}
       WHERE id = $1`,
     cambiaDia
       ? [id, bancoId, formaId, monto, referencia || null, tasa, tasaSimbolo, dia]
       : [id, bancoId, formaId, monto, referencia || null, tasa, tasaSimbolo]),
     sql`INSERT INTO pagos_correcciones (pago_id, pedido_venta_id, antes, despues, motivo, usuario)
       VALUES (${id}, ${antes.pedido_venta_id}, ${JSON.stringify(foto(antes))}::jsonb, ${JSON.stringify(despues)}::jsonb, ${motivo}, ${usuario || null})`,
+    ...financiados.flatMap((f) => [
+      sql.query(`UPDATE pagos SET ${moverDia('$2')} WHERE id = $1`, [f.id, dia]),
+      sql`INSERT INTO pagos_correcciones (pago_id, pedido_venta_id, antes, despues, motivo, usuario)
+        VALUES (${f.id}, ${antes.pedido_venta_id}, ${JSON.stringify(foto(f))}::jsonb, ${JSON.stringify({ ...foto(f), dia })}::jsonb,
+          ${`Movido con la inicial: ${motivo}`.slice(0, 300)}, ${usuario || null})`,
+    ]),
   ]);
-  return { ok: true, pago_id: id, pedido_venta_id: antes.pedido_venta_id, antes: foto(antes), despues };
+  return { ok: true, pago_id: id, pedido_venta_id: antes.pedido_venta_id, antes: foto(antes), despues, cashea_movidos: financiados.map((f) => f.id) };
 }
 
 /** Correcciones de los pagos de un pedido, la más nueva primero. */

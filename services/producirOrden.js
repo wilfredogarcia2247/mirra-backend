@@ -121,4 +121,26 @@ async function crearOrdenesFaltantes(sql, pedidoId) {
   await sql.transaction(lineas.flatMap((l) => consultasOrdenDeLinea(sql, l.id)));
 }
 
-module.exports = { producirOrden, crearOrdenesFaltantes, crearOrdenDeLinea };
+/**
+ * Pedido cerrado (Cancelado o Completado): no se produce para él (2026-12-21, el panel dejaba producir en un pedido
+ * cancelado). Busca el pedido por id o por la orden (su pedido_venta_id o la línea que la tiene ligada).
+ * Devuelve el mensaje para el usuario, o null si se puede producir.
+ */
+async function avisoPedidoCerrado(sql, { pedidoId = null, ordenId = null } = {}) {
+  let filas;
+  if (pedidoId) {
+    filas = await sql`SELECT id, estado FROM pedidos_venta WHERE id = ${pedidoId}`;
+  } else if (ordenId) {
+    filas = await sql`
+      SELECT p.id, p.estado FROM pedidos_venta p
+      WHERE p.id = (SELECT pedido_venta_id FROM ordenes_produccion WHERE id = ${ordenId})
+         OR p.id IN (SELECT pedido_venta_id FROM pedido_venta_productos WHERE orden_produccion_id = ${ordenId})`;
+  } else return null;
+  const cerrado = (filas || []).find((f) => /^(cancel|complet)/i.test(String(f.estado || '').trim()));
+  if (!cerrado) return null;
+  return /^cancel/i.test(String(cerrado.estado).trim())
+    ? `El pedido ${cerrado.id} está cancelado: actívalo primero para producir.`
+    : `El pedido ${cerrado.id} ya está completado: no se produce para él.`;
+}
+
+module.exports = { producirOrden, crearOrdenesFaltantes, crearOrdenDeLinea, avisoPedidoCerrado };
