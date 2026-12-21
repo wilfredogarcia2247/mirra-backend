@@ -481,6 +481,7 @@ async function getComponentesForLine(productoId, formulaId, formulaNombre, produ
 router.get('/', async (req, res) => {
   try {
     const qStart = Date.now();
+    await asegurarColumnaSet(); // la columna del Set puede no existir aún en una base nueva
     const rows = await sql`
       SELECT
         p.*,
@@ -495,6 +496,7 @@ router.get('/', async (req, res) => {
         COALESCE(pv.costo_unitario, prod.costo) AS costo,
         pv.orden_produccion_id,
         COALESCE(pv.produccion_creada, FALSE) AS produccion_creada,
+        pv.set_etiqueta,
         prod.image_url,
         (COALESCE(op.produced_total,0) >= pv.cantidad) AS produccion_completada
       FROM pedidos_venta p
@@ -527,6 +529,7 @@ router.get('/', async (req, res) => {
         formula_nombre: row.formula_nombre || null,
         orden_produccion_id: row.orden_produccion_id || null,
         produccion_creada: !!row.produccion_creada,
+        set_etiqueta: row.set_etiqueta || null, // Set toda ocasión (para verlo en el panel)
         cantidad,
         producto_nombre: row.producto_nombre,
         produccion_completada: !!row.produccion_completada,
@@ -761,6 +764,7 @@ router.get('/buscar', async (req, res) => {
     const idBuscado = /^\d+$/.test(term) && term.length <= 9 ? Number(term) : -1;
 
     const qStart = Date.now();
+    await asegurarColumnaSet(); // la columna del Set puede no existir aún en una base nueva
     const rows = await sql`
       WITH selected AS (
         SELECT * FROM pedidos_venta
@@ -787,6 +791,7 @@ router.get('/buscar', async (req, res) => {
         COALESCE(pv.costo_unitario, prod.costo) AS costo,
         pv.orden_produccion_id,
         COALESCE(pv.produccion_creada, FALSE) AS produccion_creada,
+        pv.set_etiqueta,
         prod.image_url,
         (COALESCE(op.produced_total,0) >= pv.cantidad) AS produccion_completada
       FROM selected s
@@ -819,6 +824,7 @@ router.get('/buscar', async (req, res) => {
         formula_nombre: row.formula_nombre || null,
         orden_produccion_id: row.orden_produccion_id || null,
         produccion_creada: !!row.produccion_creada,
+        set_etiqueta: row.set_etiqueta || null, // Set toda ocasión (para verlo en el panel)
         cantidad,
         producto_nombre: row.producto_nombre,
         produccion_completada: !!row.produccion_completada,
@@ -864,6 +870,7 @@ router.get('/paginated', async (req, res) => {
     const total = parseInt(countResult[0].count);
 
     const pageStart = Date.now();
+    await asegurarColumnaSet(); // la columna del Set puede no existir aún en una base nueva
     const rows = await sql`
       WITH selected AS (
         SELECT * FROM pedidos_venta
@@ -883,6 +890,7 @@ router.get('/paginated', async (req, res) => {
         COALESCE(pv.costo_unitario, prod.costo) AS costo,
         pv.orden_produccion_id,
         COALESCE(pv.produccion_creada, FALSE) AS produccion_creada,
+        pv.set_etiqueta,
         prod.image_url,
         (COALESCE(op.produced_total,0) >= pv.cantidad) AS produccion_completada
       FROM selected s
@@ -919,6 +927,7 @@ router.get('/paginated', async (req, res) => {
         formula_nombre: row.formula_nombre || null,
         orden_produccion_id: row.orden_produccion_id || null,
         produccion_creada: !!row.produccion_creada,
+        set_etiqueta: row.set_etiqueta || null, // Set toda ocasión (para verlo en el panel)
         cantidad,
         producto_nombre: row.producto_nombre,
         produccion_completada: !!row.produccion_completada,

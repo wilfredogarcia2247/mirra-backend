@@ -29,7 +29,7 @@ router.put('/:id/corregir', async (req, res) => {
     }
     return res.json(r);
   } catch (err) {
-    if (err && (err.status === 400 || err.status === 404)) return res.status(err.status).json({ error: err.message });
+    if (err && [400, 404, 409].includes(err.status)) return res.status(err.status).json({ error: err.message });
     console.error('Error corrigiendo pago:', err && err.message ? err.message : err);
     return res.status(500).json({ error: 'Error corrigiendo el pago' });
   }
