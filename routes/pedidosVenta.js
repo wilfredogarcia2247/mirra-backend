@@ -43,7 +43,7 @@ const {
 const { usuarioActual } = require('../services/movimientosInventario');
 const { asegurarUsuarioPagos, monedaDe } = require('../services/pagosLista');
 const cashea = require('../services/cashea');
-const { producirOrden, crearOrdenesFaltantes, crearOrdenDeLinea } = require('../services/producirOrden');
+const { producirOrden, crearOrdenesFaltantes, crearOrdenDeLinea, avisoPedidoCerrado } = require('../services/producirOrden');
 const { vigilarApartado } = require('../services/esenciaApartada');
 
 // Pedidos que se están cobrando en este momento: si recargan la página y vuelven a cobrar mientras el primer
@@ -3164,6 +3164,8 @@ router.post('/:pedidoId/lineas/:lineaId/ordenes-produccion', async (req, res) =>
       sql`SELECT * FROM pedido_venta_productos WHERE id = ${lineaId} AND pedido_venta_id = ${pedidoId}`,
     ]);
     if (!pedidoRows.length) return res.status(404).json({ error: 'Pedido no encontrado' });
+    const cerrado = await avisoPedidoCerrado(sql, { pedidoId });
+    if (cerrado) return res.status(400).json({ error: cerrado });
     const linea = lineaRows[0];
     if (!linea) return res.status(404).json({ error: 'Línea de pedido no encontrada' });
     if (!linea.formula_id) return res.status(400).json({ error: 'La línea no tiene formula_id asociada' });
