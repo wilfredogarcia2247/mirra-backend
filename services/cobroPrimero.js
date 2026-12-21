@@ -81,4 +81,15 @@ async function avisoConPagos(sql, pedidoId, que = 'cambiar el pedido') {
   return `El pedido ${pedidoId} ya tiene pagos registrados: no se puede ${que}. Si hace falta, corrige el pago o haz una devolución.`;
 }
 
-module.exports = { asegurarRegalia, estadoCobro, avisoSinCobro, pedidoDeOrden, avisoConPagos };
+// Con el pedido pagado y sin producir se pueden cambiar perfumes (decisión del dueño 2026-12-21):
+// el total cambia y el pago se cuadra después. Solo se bloquea si se pagó con Cashea.
+async function avisoCambioPerfumes(sql, pedidoId) {
+  const filas = await sql`SELECT 1 FROM pagos WHERE pedido_venta_id = ${pedidoId} AND cashea_parte IS NOT NULL LIMIT 1`;
+  if (filas && filas.length) {
+    return `El pedido ${pedidoId} se pagó con Cashea: no se pueden cambiar los perfumes. Si hace falta, corrige el pago primero.`;
+  }
+  return null;
+}
+
+module.exports = {
+  avisoCambioPerfumes, asegurarRegalia, estadoCobro, avisoSinCobro, pedidoDeOrden, avisoConPagos };

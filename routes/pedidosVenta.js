@@ -10,7 +10,7 @@ const { buildDailySalesClose } = require('../services/dailySalesClose');
 const { cuadreDelDia } = require('../services/cuadreDiario');
 const { subirYComparar, compararGuardado } = require('../services/cuadreBancamiga');
 const { asegurarPorCobrar } = require('../services/porCobrar');
-const { asegurarRegalia, avisoSinCobro, avisoConPagos } = require('../services/cobroPrimero');
+const { asegurarRegalia, avisoSinCobro, avisoConPagos, avisoCambioPerfumes } = require('../services/cobroPrimero');
 const { datosMensajeCierre } = require('../services/mensajeCierre');
 const { buildDeliveryReport } = require('../services/deliveryReport');
 const { normalizarEntregaAdmin } = require('../services/entregaPedido');
@@ -2090,7 +2090,7 @@ router.post('/:id/items', async (req, res) => {
   if (!Array.isArray(productos) || productos.length === 0)
     return res.status(400).json({ error: 'Productos requeridos' });
   try {
-    const conPagos = await avisoConPagos(sql, pedidoId, 'agregar perfumes');
+    const conPagos = await avisoCambioPerfumes(sql, pedidoId);
     if (conPagos) return res.status(409).json({ error: conPagos });
   } catch (e) { return res.status(500).json({ error: 'No se pudo revisar el pedido' }); }
 
@@ -3235,7 +3235,7 @@ router.delete('/:pedidoId/lineas/:lineaId', async (req, res) => {
       await sql`ROLLBACK`;
       return res.status(400).json({ error: `No se pueden eliminar líneas de un pedido con estado ${pedido.estado}` });
     }
-    const conPagos = await avisoConPagos(sql, pedidoId, 'quitar perfumes');
+    const conPagos = await avisoCambioPerfumes(sql, pedidoId);
     if (conPagos) {
       await sql`ROLLBACK`;
       return res.status(409).json({ error: conPagos });
