@@ -41,6 +41,23 @@ function validarClaveAsesora(req, res, next) {
   return next();
 }
 
+let ajustesSeguimientoAsegurados = false;
+async function asegurarAjustesSeguimiento() {
+  if (ajustesSeguimientoAsegurados) return;
+  await sql`
+    CREATE TABLE IF NOT EXISTS pedido_venta_ajustes (
+      id SERIAL PRIMARY KEY,
+      pedido_venta_id INT NOT NULL,
+      tipo VARCHAR(20) NOT NULL,
+      modo VARCHAR(20) NOT NULL,
+      valor NUMERIC NOT NULL,
+      motivo TEXT NOT NULL,
+      created_at TIMESTAMP WITHOUT TIME ZONE DEFAULT NOW()
+    )
+  `;
+  ajustesSeguimientoAsegurados = true;
+}
+
 router.get('/seguimiento-asesora', validarClaveAsesora, async (req, res) => {
   try {
     const pedidos = await sql`
@@ -70,6 +87,77 @@ router.get('/seguimiento-asesora', validarClaveAsesora, async (req, res) => {
   } catch (e) {
     console.error('Error listando pedidos para seguimiento de la asesora:', e);
     return res.status(500).json({ error: 'No se pudieron consultar los pedidos' });
+  }
+});
+
+router.get('/seguimiento-asesora/:id', validarClaveAsesora, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Número de pedido inválido' });
+  const normalizarTelefono = (valor) => {
+    let n = String(valor || '').replace(/\D/g, '');
+    if (n.startsWith('00')) n = n.slice(2);
+    if (n.length === 11 && n.startsWith('0')) n = `58${n.slice(1)}`;
+    else if (n.length === 10 && /^[234]/.test(n)) n = `58${n}`;
+    return /^\d{8,15}$/.test(n) ? n : '';
+  };
+  const telefonoChat = normalizarTelefono(req.query.telefono);
+  if (!telefonoChat) return res.status(404).json({ error: 'No encontramos ese pedido asociado a este chat' });
+  try {
+    await asegurarAjustesSeguimiento();
+    const rows = await sql`
+      SELECT pv.id, pv.estado, pv.telefono, pv.tipo_entrega, pv.tasa_cambio_monto, pv.descuento_cupon, pv.descuento_mayor,
+        COALESCE((
+          SELECT SUM(COALESCE(pvp.precio_venta, 0) * COALESCE(pvp.cantidad, 0))
+          FROM pedido_venta_productos pvp WHERE pvp.pedido_venta_id = pv.id
+        ), 0) AS subtotal_usd,
+        (SELECT tc.monto FROM tasas_cambio tc WHERE tc.activo = TRUE ORDER BY tc.id DESC LIMIT 1) AS tasa_actual,
+        (SELECT tc.simbolo FROM tasas_cambio tc WHERE tc.activo = TRUE ORDER BY tc.id DESC LIMIT 1) AS tasa_simbolo,
+        (SELECT COUNT(*) FROM pagos pg WHERE pg.pedido_venta_id = pv.id) AS pagos_registrados
+      FROM pedidos_venta pv
+      WHERE pv.id = ${id}
+      LIMIT 1
+    `;
+    const pedido = rows?.[0];
+    if (!pedido) return res.status(404).json({ error: 'No encontramos ese pedido' });
+    if (normalizarTelefono(pedido.telefono) !== telefonoChat) return res.status(404).json({ error: 'No encontramos ese pedido asociado a este chat' });
+    if (String(pedido.estado || '').toLowerCase() !== 'pendiente' || Number(pedido.pagos_registrados) > 0
+      || String(pedido.tipo_entrega || '').toLowerCase() === 'delivery') {
+      return res.json({ puede_responder: false, estado: pedido.estado, pagos_registrados: Number(pedido.pagos_registrados) });
+    }
+
+    const ajustes = await sql`
+      SELECT tipo, modo, valor FROM pedido_venta_ajustes WHERE pedido_venta_id = ${id} ORDER BY created_at ASC, id ASC
+    `;
+    const redondear = (n) => Math.round((Number(n) || 0) * 100) / 100;
+    const subtotal = redondear(pedido.subtotal_usd);
+    let descuentos = redondear(Number(pedido.descuento_cupon || 0) + Number(pedido.descuento_mayor || 0));
+    let recargos = 0;
+    for (const ajuste of ajustes || []) {
+      const valor = Number(ajuste.valor || 0);
+      const aplicado = String(ajuste.modo || '').toLowerCase() === 'porcentaje'
+        ? redondear(subtotal * valor / 100)
+        : redondear(valor);
+      if (String(ajuste.tipo || '').toLowerCase() === 'descuento') descuentos = redondear(descuentos + aplicado);
+      if (String(ajuste.tipo || '').toLowerCase() === 'recargo') recargos = redondear(recargos + aplicado);
+    }
+    const totalUsd = Math.max(0, redondear(subtotal - descuentos + recargos));
+    const tasa = Number(pedido.tasa_actual || pedido.tasa_cambio_monto || 0);
+    if (!(tasa > 0)) return res.json({ puede_responder: false, motivo: 'No hay una tasa vigente para calcular el monto en bolívares.' });
+    const totalBs = redondear(totalUsd * tasa);
+    const formato = (n) => Number(n).toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    return res.json({
+      puede_responder: true,
+      pedido_id: pedido.id,
+      total_usd: totalUsd,
+      total_usd_texto: `$${formato(totalUsd)}`,
+      tasa,
+      tasa_simbolo: pedido.tasa_simbolo || 'Bs',
+      total_bs: totalBs,
+      total_bs_texto: `${pedido.tasa_simbolo || 'Bs'} ${formato(totalBs)}`,
+    });
+  } catch (e) {
+    console.error('Error consultando monto actual para la asesora:', e);
+    return res.status(500).json({ error: 'No se pudo consultar el monto actual del pedido' });
   }
 });
 
