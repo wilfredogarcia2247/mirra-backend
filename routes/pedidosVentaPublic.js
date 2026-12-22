@@ -44,7 +44,7 @@ function validarClaveAsesora(req, res, next) {
 router.get('/seguimiento-asesora', validarClaveAsesora, async (req, res) => {
   try {
     const pedidos = await sql`
-      SELECT pv.id, pv.estado, pv.nombre_cliente, pv.telefono, pv.fecha, pv.monto,
+      SELECT pv.id, pv.estado, pv.nombre_cliente, pv.telefono, pv.fecha,
         COALESCE(
           json_agg(json_build_object(
             'producto_nombre', COALESCE(pvp.nombre_producto, prod.nombre),
@@ -65,7 +65,6 @@ router.get('/seguimiento-asesora', validarClaveAsesora, async (req, res) => {
       nombre_cliente: p.nombre_cliente,
       telefono: p.telefono,
       fecha: p.fecha,
-      total: Number(p.monto || 0),
       productos: p.productos || [],
     })));
   } catch (e) {
