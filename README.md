@@ -6,6 +6,8 @@ Aromas es un sistema de gestión para empresas de perfumería, desarrollado en N
 
 ## Características
 
+La bandeja de seguimiento de la asesora usa `GET /api/pedidos-venta/seguimiento-asesora`, endpoint de solo lectura protegido por `MIRRA_ASESORA_PEDIDOS_KEY`. Configura el mismo secreto en el servicio `mirra-asesora`; nunca se incluye en el navegador.
+
 - API RESTful modular
 - Autenticación JWT y roles (admin, empleado)
 - Base de datos NeonDB (PostgreSQL serverless)

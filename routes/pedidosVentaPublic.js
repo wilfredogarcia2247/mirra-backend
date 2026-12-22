@@ -1,4 +1,5 @@
 const express = require('express');
+const crypto = require('crypto');
 const router = express.Router();
 const { neon } = require('@neondatabase/serverless');
 const sql = neon(process.env.DATABASE_URL);
@@ -27,6 +28,51 @@ const {
   lineasDelPedido,
   reglasParaGuardar,
 } = require('../services/descuentoMayor');
+
+// Endpoint de solo lectura para la bandeja de seguimiento de la asesora.
+// La clave compartida vive únicamente en Dokploy; nunca se envía al navegador.
+function validarClaveAsesora(req, res, next) {
+  const configurada = String(process.env.MIRRA_ASESORA_PEDIDOS_KEY || '');
+  const enviada = String(req.get('x-mirra-asesora-key') || '');
+  if (!configurada) return res.status(503).json({ error: 'Seguimiento de pedidos no configurado' });
+  const a = Buffer.from(configurada);
+  const b = Buffer.from(enviada);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return res.sendStatus(401);
+  return next();
+}
+
+router.get('/seguimiento-asesora', validarClaveAsesora, async (req, res) => {
+  try {
+    const pedidos = await sql`
+      SELECT pv.id, pv.estado, pv.nombre_cliente, pv.telefono, pv.fecha, pv.monto,
+        COALESCE(
+          json_agg(json_build_object(
+            'producto_nombre', COALESCE(pvp.nombre_producto, prod.nombre),
+            'cantidad', pvp.cantidad
+          )) FILTER (WHERE pvp.id IS NOT NULL),
+          '[]'::json
+        ) AS productos
+      FROM pedidos_venta pv
+      LEFT JOIN pedido_venta_productos pvp ON pvp.pedido_venta_id = pv.id
+      LEFT JOIN productos prod ON prod.id = pvp.producto_id
+      WHERE pv.estado = 'Pendiente'
+      GROUP BY pv.id
+      ORDER BY pv.fecha DESC NULLS LAST, pv.id DESC
+    `;
+    return res.json((pedidos || []).map((p) => ({
+      id: p.id,
+      estado: p.estado,
+      nombre_cliente: p.nombre_cliente,
+      telefono: p.telefono,
+      fecha: p.fecha,
+      total: Number(p.monto || 0),
+      productos: p.productos || [],
+    })));
+  } catch (e) {
+    console.error('Error listando pedidos para seguimiento de la asesora:', e);
+    return res.status(500).json({ error: 'No se pudieron consultar los pedidos' });
+  }
+});
 
 function formatOrderWhatsappNotificationPayload(pedido) {
   return {
