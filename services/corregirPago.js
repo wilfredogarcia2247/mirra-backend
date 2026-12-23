@@ -9,8 +9,12 @@
 // - Si el banco nuevo es de otra moneda, el monto se escribe en la moneda nueva y la tasa se ajusta:
 //   a $ → tasa 1; a Bs → la tasa que ya tenía el pago (si era de Bs), si no la del pedido, si no la activa.
 // - El día se cambia conservando la hora (en hora de Venezuela); `pagos.fecha` se guarda en UTC sin zona.
+// - Pagos unidos (2026-12-23, `pago_junto_id`: inicial de Cashea + delivery en una sola transferencia): si cambia el
+//   banco, la forma, la referencia o el día de uno, el otro cambia igual (su monto se queda; si cambia la moneda, se
+//   pasa con su valor en $).
 const { neon } = require('@neondatabase/serverless');
 const { monedaDe, asegurarUsuarioPagos } = require('./pagosLista');
+const { asegurarPagoJunto } = require('./pagoJunto');
 
 const sql = neon(process.env.DATABASE_URL);
 const ZONA = 'America/Caracas';
@@ -77,6 +81,14 @@ const moverDia = (p) => `
 /** Partes financiadas por Cashea de un pedido (con los datos de `leerPago`). */
 async function financiadosDe(pedidoId) {
   const filas = await sql`SELECT id FROM pagos WHERE pedido_venta_id = ${pedidoId} AND cashea_parte = 'financiado' ORDER BY id`;
+  return (await Promise.all(filas.map((f) => leerPago(f.id)))).filter(Boolean);
+}
+
+/** El otro pago del mismo pago del cliente (unido con pago_junto_id), con los datos de `leerPago`. */
+async function unidosDe(pagoId) {
+  await asegurarPagoJunto(sql);
+  const filas = await sql`SELECT id FROM pagos WHERE id <> ${pagoId}
+    AND (pago_junto_id = ${pagoId} OR id = (SELECT pago_junto_id FROM pagos WHERE id = ${pagoId}))`;
   return (await Promise.all(filas.map((f) => leerPago(f.id)))).filter(Boolean);
 }
 
@@ -179,6 +191,18 @@ async function corregirPago(pagoId, body, usuario) {
   // La parte financiada de Cashea va con la inicial: si cambia el día de la inicial, se mueve también
   const financiados = (cambiaDia && antes.cashea_parte === 'inicial') ? await financiadosDe(antes.pedido_venta_id) : [];
   if (financiados.length) await exigirSinDeposito(financiados.map((f) => f.id));
+  // El otro pago unido (mismo pago del cliente) cambia igual, menos el monto
+  const cambiaDatos = bancoId !== Number(antes.banco_id) || formaId !== Number(antes.forma_pago_id)
+    || referencia !== String(antes.referencia || '') || cambiaDia;
+  const unidos = cambiaDatos ? await unidosDe(id) : [];
+  const enUsd = (p) => (monedaDe(p.banco_moneda || p.tasa_simbolo) === 'Bs'
+    ? Number(p.monto) / (Number(p.tasa) > 1 ? Number(p.tasa) : Number(p.pedido_tasa) > 1 ? Number(p.pedido_tasa) : 1)
+    : Number(p.monto));
+  const unidosNuevos = unidos.map((u) => {
+    const igualMoneda = monedaDe(u.banco_moneda || u.tasa_simbolo) === monedaNueva;
+    const montoU = igualMoneda ? Number(u.monto) : Math.round((monedaNueva === 'Bs' ? enUsd(u) * Number(tasa) : enUsd(u)) * 100) / 100;
+    return { u, montoU, despuesU: { ...despues, monto: montoU } };
+  });
 
   // Una sola transacción real de Neon: el pago, la parte de Cashea y su historial van juntos
   await sql.transaction([
@@ -197,8 +221,20 @@ async function corregirPago(pagoId, body, usuario) {
         VALUES (${f.id}, ${antes.pedido_venta_id}, ${JSON.stringify(foto(f))}::jsonb, ${JSON.stringify({ ...foto(f), dia })}::jsonb,
           ${`Movido con la inicial: ${motivo}`.slice(0, 300)}, ${usuario || null})`,
     ]),
+    ...unidosNuevos.flatMap(({ u, montoU, despuesU }) => [
+      sql.query(`
+        UPDATE pagos SET banco_id = $2, forma_pago_id = $3, monto = $4, referencia = $5, tasa = $6, tasa_simbolo = $7
+          ${cambiaDia ? `, ${moverDia('$8')}` : ''}
+        WHERE id = $1`,
+      cambiaDia
+        ? [u.id, bancoId, formaId, montoU, referencia || null, tasa, tasaSimbolo, dia]
+        : [u.id, bancoId, formaId, montoU, referencia || null, tasa, tasaSimbolo]),
+      sql`INSERT INTO pagos_correcciones (pago_id, pedido_venta_id, antes, despues, motivo, usuario)
+        VALUES (${u.id}, ${antes.pedido_venta_id}, ${JSON.stringify(foto(u))}::jsonb, ${JSON.stringify(despuesU)}::jsonb,
+          ${`Cambiado con el pago unido: ${motivo}`.slice(0, 300)}, ${usuario || null})`,
+    ]),
   ]);
-  return { ok: true, pago_id: id, pedido_venta_id: antes.pedido_venta_id, antes: foto(antes), despues, cashea_movidos: financiados.map((f) => f.id) };
+  return { ok: true, pago_id: id, pedido_venta_id: antes.pedido_venta_id, antes: foto(antes), despues, cashea_movidos: financiados.map((f) => f.id), unidos_cambiados: unidos.map((u) => u.id) };
 }
 
 /** Correcciones de los pagos de un pedido, la más nueva primero. */
