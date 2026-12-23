@@ -10,6 +10,7 @@
 const { neon } = require('@neondatabase/serverless');
 const contab = require('./contabilidad');
 const { monedaDe, asegurarUsuarioPagos } = require('./pagosLista');
+const { asegurarPagoJunto } = require('./pagoJunto');
 
 const sql = neon(process.env.DATABASE_URL);
 const ZONA = 'America/Caracas';
@@ -34,6 +35,7 @@ function asegurarCashea() {
       await sql`ALTER TABLE pagos ADD COLUMN IF NOT EXISTS cashea_parte TEXT`; // 'inicial' | 'financiado'
       await sql`ALTER TABLE pagos ADD COLUMN IF NOT EXISTS cashea_cuotas INTEGER`;
       await sql`ALTER TABLE pagos ADD COLUMN IF NOT EXISTS cashea_orden TEXT`;
+      await asegurarPagoJunto(sql);
       await sql`CREATE TABLE IF NOT EXISTS cashea_depositos (
         id SERIAL PRIMARY KEY,
         semana DATE NOT NULL,
@@ -143,6 +145,10 @@ async function pagadoUsd(pedidoId, tasaPedido) {
  * datos: { inicial: { banco_id, forma_pago_id, monto, referencia, fecha_transaccion }, cuotas: 3|6, orden }
  * Guarda dos pagos: la inicial (en su banco) y la parte de Cashea (calculada aquí: total − pagado − inicial).
  * Con { sin_inicial: true } (promoción de Cashea, 2026-12-16) no hay inicial: un solo pago, todo lo financia Cashea.
+ * Con { aparte: { banco_id, forma_pago_id, monto, referencia, fecha_transaccion, ajuste_ids } } (2026-12-23) el cliente
+ * paga aparte (pago normal, fuera de Cashea) los recargos marcados del pedido (delivery, bolsa...): Cashea no los financia.
+ * Con aparte.junto = true lo pagó en la MISMA transferencia que la inicial: inicial.monto es lo que pagó en total; lo de
+ * aparte (los recargos marcados) se separa solo y se guarda con el banco, forma y referencia de la inicial, unido a ella.
  */
 async function registrarPagoCashea(pedidoId, datos, usuario) {
   return guardarPagoCashea(await prepararPagoCashea(pedidoId, datos), usuario);
@@ -159,7 +165,7 @@ async function prepararPagoCashea(pedidoId, datos) {
   if (!CUOTAS.includes(cuotas)) throw error(400, 'Elige en cuántas cuotas paga el cliente (3 o 6)');
   const bancoId = Number(ini.banco_id);
   const formaId = Number(ini.forma_pago_id);
-  const monto = num(ini.monto);
+  let monto = num(ini.monto);
   const referencia = String(ini.referencia || '').trim().slice(0, 120);
   const orden = String(d.orden || '').trim().slice(0, 60) || null;
   if (!sinInicial) {
@@ -176,6 +182,12 @@ async function prepararPagoCashea(pedidoId, datos) {
     totalPedidoUsd(id),
   ]);
   if (!sinInicial && bancoId === cuenta.banco_id) throw error(400, 'La inicial va al banco donde la pagó el cliente, no a Cashea');
+  const junto = !!(d.aparte && d.aparte.junto === true);
+  if (junto && sinInicial) throw error(400, 'Sin inicial no hay pago con el que juntar lo de aparte');
+  const aparte = await prepararAparte(id, junto
+    ? { ...d.aparte, banco_id: bancoId, forma_pago_id: formaId, referencia, fecha_transaccion: ini.fecha_transaccion, monto: 1 }
+    : d.aparte, cuenta);
+  if (aparte) aparte.junto = junto;
 
   const ped = pedRows[0];
   if (!ped) throw error(404, 'Pedido no encontrado');
@@ -188,9 +200,22 @@ async function prepararPagoCashea(pedidoId, datos) {
   const tasaPedido = num(ped.tasa_cambio_monto) > 1 ? num(ped.tasa_cambio_monto) : await tasaActivaBs();
   const enBs = !sinInicial && monedaDe(banco.moneda) === 'Bs';
   if (enBs && !(tasaPedido > 0)) throw error(400, 'El pedido no tiene tasa de cambio');
+  if (aparte && aparte.junto) {
+    // Lo de aparte sale del mismo pago: los recargos marcados en la moneda de ese banco; el resto es la inicial
+    aparte.monto = enBs ? dinero(aparte.recargosUsd * tasaPedido) : aparte.recargosUsd;
+    monto = dinero(monto - aparte.monto);
+    if (!(monto > 0)) throw error(400, 'Lo que pagó no alcanza para lo de aparte: escribe el monto completo del pago (inicial + aparte)');
+  }
   const inicialUsd = dinero(enBs ? monto / tasaPedido : monto);
   const pagado = await pagadoUsd(id, tasaPedido);
-  const financiado = dinero(total - pagado - inicialUsd);
+  const aparteUsd = aparte ? dinero(aparte.enBs ? aparte.monto / tasaPedido : aparte.monto) : 0;
+  if (aparte) {
+    if (aparte.enBs && !(tasaPedido > 0)) throw error(400, 'El pedido no tiene tasa de cambio');
+    if (aparteUsd > dinero(aparte.recargosUsd + 0.5)) {
+      throw error(400, `Lo que paga aparte (${aparteUsd.toFixed(2)} $) es más que los recargos marcados (${aparte.recargosUsd.toFixed(2)} $)`);
+    }
+  }
+  const financiado = dinero(total - pagado - inicialUsd - aparteUsd);
   if (!(financiado > 0)) throw error(400, sinInicial ? 'El pedido ya está pagado: no queda nada para Cashea' : 'La inicial ya cubre el total: regístralo como pago normal');
 
   let fechaTx = null;
@@ -198,19 +223,73 @@ async function prepararPagoCashea(pedidoId, datos) {
     const f = new Date(ini.fecha_transaccion);
     if (!Number.isNaN(f.getTime())) fechaTx = f.toISOString();
   }
-  return { id, sinInicial, formaId, bancoId, monto, referencia, fechaTx, enBs, tasaPedido, cuotas, orden, cuenta, financiado, total, inicialUsd };
+  return { id, sinInicial, formaId, bancoId, monto, referencia, fechaTx, enBs, tasaPedido, cuotas, orden, cuenta, financiado, total, inicialUsd, aparte, aparteUsd };
+}
+
+/** Recargos que el cliente paga aparte: revisa el pago y suma en $ los recargos marcados de ESTE pedido. */
+async function prepararAparte(pedidoId, a, cuenta) {
+  if (!a) return null;
+  const ids = [...new Set((Array.isArray(a.ajuste_ids) ? a.ajuste_ids : []).map(Number))].filter((n) => Number.isInteger(n) && n > 0);
+  if (!ids.length) throw error(400, 'Marca qué recargos paga aparte');
+  const bancoId = Number(a.banco_id);
+  const formaId = Number(a.forma_pago_id);
+  const monto = num(a.monto);
+  const referencia = String(a.referencia || '').trim().slice(0, 120);
+  if (!Number.isInteger(bancoId) || bancoId <= 0) throw error(400, 'Elige el banco de lo que paga aparte');
+  if (bancoId === cuenta.banco_id) throw error(400, 'Lo que paga aparte va al banco donde lo pagó el cliente, no a Cashea');
+  if (!Number.isInteger(formaId) || formaId <= 0) throw error(400, 'Elige la forma de pago de lo que paga aparte');
+  if (!(monto > 0)) throw error(400, 'Escribe el monto de lo que paga aparte');
+  const [bancoRows, formaRows, recargos] = await Promise.all([
+    sql`SELECT moneda FROM bancos WHERE id = ${bancoId}`,
+    sql`SELECT nombre FROM formas_pago WHERE id = ${formaId}`,
+    sql`
+      WITH l AS (
+        SELECT COALESCE(SUM(COALESCE(pvp.cantidad, 0) * COALESCE(pvp.precio_venta, prod.precio_venta, 0)), 0) AS subtotal
+        FROM pedido_venta_productos pvp LEFT JOIN productos prod ON prod.id = pvp.producto_id
+        WHERE pvp.pedido_venta_id = ${pedidoId}
+      )
+      SELECT a.id, CASE WHEN LOWER(a.modo) = 'porcentaje' THEN l.subtotal * a.valor / 100 ELSE a.valor END AS usd
+      FROM pedido_venta_ajustes a, l
+      WHERE a.pedido_venta_id = ${pedidoId} AND LOWER(a.tipo) = 'recargo' AND a.id = ANY(${ids})`,
+  ]);
+  if (!bancoRows[0]) throw error(400, 'Banco no encontrado');
+  if (!formaRows[0]) throw error(400, 'Forma de pago no encontrada');
+  if (recargos.length !== ids.length) throw error(400, 'Algún recargo marcado ya no está en el pedido: vuelve a abrir el pago');
+  const esEfectivo = /efect/i.test(String(formaRows[0].nombre || ''));
+  if (!esEfectivo && !referencia) throw error(400, 'Escribe la referencia de lo que paga aparte');
+  let fechaTx = null;
+  if (a.fecha_transaccion) {
+    const f = new Date(a.fecha_transaccion);
+    if (!Number.isNaN(f.getTime())) fechaTx = f.toISOString();
+  }
+  return {
+    bancoId, formaId, monto, referencia: referencia || null, fechaTx, ajusteIds: ids,
+    enBs: monedaDe(bancoRows[0].moneda) === 'Bs',
+    recargosUsd: dinero(recargos.reduce((s, r) => s + num(r.usd), 0)),
+  };
 }
 
 /** Guarda los dos pagos juntos: quedan los dos o ninguno (sin inicial, solo el de Cashea). */
 async function guardarPagoCashea(datos, usuario) {
-  const { id, sinInicial, formaId, bancoId, monto, referencia, fechaTx, enBs, tasaPedido, cuotas, orden, cuenta, financiado, total, inicialUsd } = datos;
+  const { id, sinInicial, formaId, bancoId, monto, referencia, fechaTx, enBs, tasaPedido, cuotas, orden, cuenta, financiado, total, inicialUsd, aparte, aparteUsd } = datos;
   // En Bs la tasa del pago es la del pedido; en $ o USDT, 1 (así todo el sistema lo lee como dólares)
   const consultas = [];
+  // Lo que paga aparte (recargos): un pago normal, sin marca de Cashea (si fue junto con la inicial, va después de ella)
+  if (aparte && !aparte.junto) consultas.push(sql`
+    INSERT INTO pagos (pedido_venta_id, forma_pago_id, banco_id, monto, referencia, fecha_transaccion, fecha, tasa, tasa_simbolo, usuario)
+    VALUES (${id}, ${aparte.formaId}, ${aparte.bancoId}, ${dinero(aparte.monto)}, ${aparte.referencia}, ${aparte.fechaTx}, NOW(),
+      ${aparte.enBs ? tasaPedido : 1}, ${aparte.enBs ? 'VES' : 'USD'}, ${usuario || null})
+    RETURNING *`);
   if (!sinInicial) consultas.push(sql`
     INSERT INTO pagos (pedido_venta_id, forma_pago_id, banco_id, monto, referencia, fecha_transaccion, fecha, tasa, tasa_simbolo,
       usuario, cashea_parte, cashea_cuotas, cashea_orden)
     VALUES (${id}, ${formaId}, ${bancoId}, ${dinero(monto)}, ${referencia}, ${fechaTx}, NOW(),
       ${enBs ? tasaPedido : 1}, ${enBs ? 'VES' : 'USD'}, ${usuario || null}, 'inicial', ${cuotas}, ${orden})
+    RETURNING *`);
+  if (aparte && aparte.junto) consultas.push(sql`
+    INSERT INTO pagos (pedido_venta_id, forma_pago_id, banco_id, monto, referencia, fecha_transaccion, fecha, tasa, tasa_simbolo, usuario, pago_junto_id)
+    VALUES (${id}, ${aparte.formaId}, ${aparte.bancoId}, ${dinero(aparte.monto)}, ${aparte.referencia}, ${aparte.fechaTx}, NOW(),
+      ${aparte.enBs ? tasaPedido : 1}, ${aparte.enBs ? 'VES' : 'USD'}, ${usuario || null}, (SELECT MAX(i.id) FROM pagos i WHERE i.pedido_venta_id = ${id} AND i.cashea_parte = 'inicial'))
     RETURNING *`);
   consultas.push(sql`
     INSERT INTO pagos (pedido_venta_id, forma_pago_id, banco_id, monto, referencia, fecha_transaccion, fecha, tasa, tasa_simbolo,
@@ -220,8 +299,9 @@ async function guardarPagoCashea(datos, usuario) {
     RETURNING *`);
   const filas = await sql.transaction(consultas);
   const parteCashea = filas[filas.length - 1][0];
-  const inicial = sinInicial ? null : filas[0][0];
-  return { inicial, cashea: parteCashea, total, inicial_usd: inicialUsd, financiado };
+  const pagoAparte = !aparte ? null : aparte.junto ? filas[1][0] : filas[0][0];
+  const inicial = sinInicial ? null : filas[aparte && !aparte.junto ? 1 : 0][0];
+  return { inicial, cashea: parteCashea, aparte: pagoAparte, aparte_usd: aparteUsd || 0, total, inicial_usd: inicialUsd, financiado };
 }
 
 // ---------------------------------------------------------------------------

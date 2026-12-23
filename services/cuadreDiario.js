@@ -15,6 +15,7 @@
 const { esRecargoDelivery } = require('./recargosPedido');
 const { ESTADOS_COMPLETADOS } = require('./clientesFrecuentes');
 const { monedaDe } = require('./pagosLista');
+const { asegurarPagoJunto } = require('./pagoJunto');
 
 const ZONA = 'America/Caracas';
 const TOLERANCIA_USD = 0.5; // diferencias menores son redondeo de la tasa
@@ -251,12 +252,15 @@ async function cuadreDelDia(sql, fecha) {
     .map((p) => String(p.referencia || '').replace(/\D/g, ''))
     .filter((r) => r.length >= 4)));
   if (refs.length) {
+    await asegurarPagoJunto(sql);
+    // Un pago unido a otro (inicial de Cashea + delivery en una sola transferencia) es el mismo pago: no cuenta
     const repetidas = await sql.query(`
       SELECT regexp_replace(p.referencia, '\\D', '', 'g') AS ref, array_agg(DISTINCT p.pedido_venta_id) AS pedidos, COUNT(*)::int AS veces
       FROM pagos p
       WHERE regexp_replace(COALESCE(p.referencia, ''), '\\D', '', 'g') = ANY($1::text[]) AND COALESCE(p.monto, 0) > 0
         -- Solo pagos cercanos: las referencias cortas (últimos dígitos) se repiten por casualidad con los meses
         AND (p.fecha AT TIME ZONE 'UTC' AT TIME ZONE '${ZONA}')::date BETWEEN $2::date - 45 AND $2::date + 45
+        AND p.pago_junto_id IS NULL
       GROUP BY 1 HAVING COUNT(*) > 1`, [refs, fecha]);
     for (const r of repetidas) {
       const peds = (r.pedidos || []).filter((x) => x != null).map(Number);

@@ -13,6 +13,7 @@
 // suma de 2 entradas del banco (el cliente pagó en dos partes). Lo que sobra se busca en el día anterior y el
 // siguiente (pagos anotados con un día de diferencia).
 const { ESTADOS_COMPLETADOS } = require('./clientesFrecuentes');
+const { asegurarPagoJunto } = require('./pagoJunto');
 const comisionBanco = require('./comisionBanco');
 
 const ZONA = 'America/Caracas';
@@ -174,9 +175,10 @@ async function compararMovimientos(sql, movimientos) {
   const hasta = dias[dias.length - 1];
 
   const hayCashea = (await sql`SELECT 1 FROM information_schema.columns WHERE table_name = 'pagos' AND column_name = 'cashea_parte'`).length > 0;
+  await asegurarPagoJunto(sql);
   // Pagos de Bancamiga desde un día antes hasta un día después (los de los bordes solo para explicar sobrantes)
   const pagos = await sql.query(`
-    SELECT p.id, p.pedido_venta_id, p.monto, p.referencia, pv.nombre_cliente, pv.estado,
+    SELECT p.id, p.pedido_venta_id, p.monto, p.referencia, p.pago_junto_id, pv.nombre_cliente, pv.estado,
       to_char((p.fecha AT TIME ZONE 'UTC' AT TIME ZONE '${ZONA}')::date, 'YYYY-MM-DD') AS dia
     FROM pagos p
     JOIN bancos b ON b.id = p.banco_id
@@ -189,6 +191,16 @@ async function compararMovimientos(sql, movimientos) {
       ${hayCashea ? "AND COALESCE(p.cashea_parte, '') <> 'financiado'" : ''}
       AND (p.fecha AT TIME ZONE 'UTC' AT TIME ZONE '${ZONA}')::date BETWEEN $1::date - 1 AND $2::date + 1
     ORDER BY p.fecha, p.id`, [desde, hasta]);
+  // Pagos unidos (inicial de Cashea + delivery en una sola transferencia): en el banco es UNA entrada, se suman
+  const porId = new Map(pagos.map((p) => [p.id, p]));
+  for (const p of pagos) {
+    const madre = p.pago_junto_id != null ? porId.get(Number(p.pago_junto_id)) : null;
+    if (madre && madre !== p) {
+      madre.monto = Number(madre.monto || 0) + Number(p.monto || 0);
+      p.unido = true;
+    }
+  }
+  for (let k = pagos.length - 1; k >= 0; k--) if (pagos[k].unido) pagos.splice(k, 1);
 
   const conRefs = (p) => ({ ...p, monto: dinero(p.monto), refs: referenciasDe(p.referencia) });
   const delPeriodo = pagos.filter((p) => p.dia >= desde && p.dia <= hasta).map(conRefs);
