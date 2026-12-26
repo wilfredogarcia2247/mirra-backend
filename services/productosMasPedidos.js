@@ -21,6 +21,7 @@ async function getRanking(sqlClient = sql) {
     FROM pedido_venta_productos pvp
     JOIN pedidos_venta pv ON pv.id = pvp.pedido_venta_id
     WHERE pv.estado NOT ILIKE 'cancel%'
+      AND pvp.precio_venta IS DISTINCT FROM 0 -- los roll-on de regalo no cuentan
     GROUP BY pvp.producto_id`;
   const ranking = new Map(rows.map((r) => [Number(r.producto_id), { recientes: r.recientes, total: r.total, unidades: r.unidades }]));
   cache = { at: Date.now(), ranking };
