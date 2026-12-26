@@ -21,6 +21,7 @@ const { normalizeOrderFulfillment } = require('../services/orderFulfillment');
 const { ensureSucursalesTable, sql: branchSql } = require('../services/sucursales');
 const { asegurarColumnaSet, limpiarSetEtiqueta } = require('../services/setEtiqueta');
 const { nombresParaCliente } = require('../services/nombrePerfumeCliente');
+const { regalosPara, guardarRegalos } = require('../services/regaloRollon');
 const {
   obtenerConfigDescuentoMayor,
   calcularDescuentoMayor,
@@ -398,6 +399,13 @@ router.post('/', async (req, res) => {
       if (faltan > 0) return res.status(400).json({ error: avisoSieteMl(faltan), faltan_7ml: faltan });
     }
 
+    // Campaña "Sube de tamaño": roll-on de 7 ml de regalo por cada 100 ml (se calcula con la esencia que sobra).
+    // Si falla, el pedido se crea igual, sin regalo.
+    const regalos = await regalosPara(productos).catch((e) => {
+      console.error('[regalo] No se pudo calcular el roll-on de regalo:', e.message || e);
+      return [];
+    });
+
     const resolvedCliente = await resolveClienteFromBody(req.body);
     const clienteIdValue =
       resolvedCliente && resolvedCliente.cliente_id != null ? Number(resolvedCliente.cliente_id) : null;
@@ -471,6 +479,11 @@ router.post('/', async (req, res) => {
         }
         // insertar la línea (guardando formula_id/formula_nombre si se proporcionó)
         await sql`INSERT INTO pedido_venta_productos (pedido_venta_id, producto_id, cantidad, costo_unitario, precio_venta, nombre_producto, formula_id, formula_nombre, orden_produccion_id, produccion_creada, set_etiqueta) VALUES (${pedido[0].id}, ${p.producto_id}, ${p.cantidad}, ${costoUnitario}, ${precioUnitario}, ${nombreProducto}, ${formulaIdToSave}, ${formulaNombreToSave}, ${null}, ${false}, ${limpiarSetEtiqueta(p.set_etiqueta)})`;
+      }
+      try {
+        await guardarRegalos(pedido[0].id, regalos);
+      } catch (e) {
+        console.error('[regalo] No se pudo guardar el roll-on de regalo del pedido', pedido[0].id, e.message || e);
       }
 
       // Calcular el total bruto de las líneas ya guardadas (mismo criterio que el detalle final)

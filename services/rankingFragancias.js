@@ -24,7 +24,7 @@ async function rankingFragancias(sql, inicio, fin) {
       WITH ${RECOMPRA_CTES},
       vendidas AS (
         SELECT pvp.producto_id, e.id AS pedido_id, pvp.formula_id,
-               COALESCE(pvp.cantidad, 0)::numeric AS cantidad,
+               COALESCE(pvp.cantidad, 0)::numeric AS cantidad, (pvp.precio_venta = 0) IS TRUE AS regalo,
                ${mlDe('COALESCE(pvp.formula_nombre, f.nombre, pvp.nombre_producto)')} AS ml
         FROM en_periodo e
         JOIN pedido_venta_productos pvp ON pvp.pedido_venta_id = e.id
@@ -33,7 +33,7 @@ async function rankingFragancias(sql, inicio, fin) {
       )
       SELECT producto_id,
              COUNT(DISTINCT pedido_id)::int AS pedidos,
-             json_agg(json_build_object('formula_id', formula_id, 'ml', ml, 'cantidad', cantidad)) AS lineas
+             json_agg(json_build_object('formula_id', formula_id, 'ml', ml, 'cantidad', cantidad, 'regalo', regalo)) AS lineas
       FROM vendidas
       GROUP BY producto_id
     `, [ESTADOS_COMPLETADOS, inicio || '', fin || '']),
@@ -76,6 +76,11 @@ async function rankingFragancias(sql, inicio, fin) {
       const ml = claveMl(l.ml);
       const cant = num(l.cantidad);
       const gU = porFormula.get(Number(l.formula_id)) ?? porTamano.get(`${p.id}|${ml}`)?.g;
+      // Regalo (roll-on de la campaña): gastó esencia, pero no es un frasco vendido
+      if (l.regalo && ml === '7') {
+        if (gU != null) gramos += cant * gU;
+        continue;
+      }
       const t = tamanos.get(ml) || { ml, frascos: 0, gramos: 0 };
       t.frascos += cant;
       if (gU != null) { t.gramos += cant * gU; gramos += cant * gU; } else sinReceta += cant;

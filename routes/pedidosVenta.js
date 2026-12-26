@@ -55,6 +55,7 @@ const { asegurarUsuarioPagos, monedaDe } = require('../services/pagosLista');
 const cashea = require('../services/cashea');
 const { producirOrden, crearOrdenesFaltantes, crearOrdenDeLinea, avisoPedidoCerrado } = require('../services/producirOrden');
 const { vigilarApartado } = require('../services/esenciaApartada');
+const { regalosPara, guardarRegalos, quitarRegalosSobrantes } = require('../services/regaloRollon');
 
 // Pedidos que se están cobrando en este momento: si recargan la página y vuelven a cobrar mientras el primer
 // envío sigue trabajando, el segundo se rechaza (evita pagos dobles). En memoria: hay un solo servidor.
@@ -2145,6 +2146,12 @@ router.post('/:id/items', async (req, res) => {
       return res.status(400).json({ error: `No se pueden agregar líneas a un pedido con estado ${pedido.estado}` });
     }
 
+    // Roll-on de regalo de los 100 ml que se agregan (campaña "Sube de tamaño"), antes de guardarlos
+    const regalos = await regalosPara(productos).catch((e) => {
+      console.error('[regalo] No se pudo calcular el roll-on de regalo:', e.message || e);
+      return [];
+    });
+
     for (const p of productos) {
       // Comportamiento consistente con endpoint público: guardar snapshot preferiendo datos de la fórmula cuando exista.
       const productoId = Number(p.producto_id);
@@ -2212,6 +2219,11 @@ router.post('/:id/items', async (req, res) => {
       }
     }
 
+    try {
+      await guardarRegalos(pedidoId, regalos);
+    } catch (e) {
+      console.error('[regalo] No se pudo guardar el roll-on de regalo del pedido', pedidoId, e.message || e);
+    }
     await sql`COMMIT`;
 
     // El cupón (o el descuento al mayor) también aplica a los productos agregados: recalcularlo
@@ -3297,6 +3309,12 @@ router.delete('/:pedidoId/lineas/:lineaId', async (req, res) => {
       await sql`UPDATE pedido_venta_productos SET cantidad = cantidad - ${cantidadQuitar} WHERE id = ${lineaId}`;
     } else {
       await sql`DELETE FROM pedido_venta_productos WHERE id = ${lineaId}`;
+    }
+    // Si se quitó un 100 ml, su roll-on de regalo también sale
+    try {
+      await quitarRegalosSobrantes(pedidoId, Number(linea.producto_id));
+    } catch (e) {
+      console.error('[regalo] No se pudo quitar el roll-on de regalo del pedido', pedidoId, e.message || e);
     }
     await sql`COMMIT`;
     await anotarSoltado('quitado del pedido');

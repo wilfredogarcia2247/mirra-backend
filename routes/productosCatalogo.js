@@ -6,6 +6,7 @@ const sql = neon(process.env.DATABASE_URL);
 const { getAgotadoProductIds, getFormulaIdsSinEsencia, getQuedanPocosProductIds, getEsenciaCatalogo } = require('../services/productosAgotados');
 const { getCategoriasPorProducto } = require('../services/productoCategorias');
 const { getMasPedidosIds } = require('../services/productosMasPedidos');
+const { subeTamanoCatalogo } = require('../services/regaloRollon');
 const { catalogoGuardado, mezclado } = require('../services/memoriaCatalogo');
 
 // Foto que puede ver cualquiera: la "Huele a" de la ficha revisada (nunca la foto vieja con el frasco original)
@@ -126,6 +127,11 @@ function crearCatalogo({ incluirOcultos = false, quitarAgotados = false } = {}) 
       console.error('No se pudo calcular la esencia del catálogo:', err.message);
       return { porFormula: new Map(), porProducto: new Map() };
     });
+    // Campaña "Sube de tamaño" (null = apagada): qué perfumes tienen el roll-on de regalo con el de 100 ml
+    const subeTamano = incluirOcultos ? null : await subeTamanoCatalogo(productIds).catch((err) => {
+      console.error('No se pudo calcular el regalo del catálogo:', err.message);
+      return null;
+    });
     // Agrupar 'formulas' (presentaciones) por producto usando las filas de `formulas`
     const formulasPorProducto = {};
     (formulasRows || []).forEach((f) => {
@@ -203,6 +209,7 @@ function crearCatalogo({ incluirOcultos = false, quitarAgotados = false } = {}) 
         quedan_pocos: !agotados.has(Number(p.id)) && quedanPocos.has(Number(p.id)),
         esencia_disponible_g: esencia.porProducto.get(Number(p.id)) ?? null,
         mas_pedido: masPedidos.has(Number(p.id)),
+        ...(subeTamano ? { sube_tamano: { regalo: subeTamano.get(Number(p.id)) || null } } : {}),
         formulas: formulasPorProducto[p.id] || [],
         // Tienda (pública): nunca la foto vieja (muchas muestran el frasco original de la marca, y por eso
         // Google Ads suspendió la cuenta). Va la foto "Huele a" de la ficha, o nada (la tienda usa el frasco Mirra).
