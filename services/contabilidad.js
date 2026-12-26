@@ -19,7 +19,10 @@
 // - Mercancía (esencias, frascos, bolsas...): es gasto y resta el mes en que se paga.
 // - Sueldos semanales: la semana va de lunes a domingo y cuenta en el mes que tiene más días de ella
 //   (el mes de su jueves), aunque se pague después.
-// - Todo se lleva en $: Bs se pasa con la tasa BCV activa; USDT = $ 1:1.
+// - Todo se lleva en $: Bs se pasa con la tasa BCV activa.
+// - USDT en gastos y sueldos (decisión del dueño 2026-12-26): se escribe a cuántos Bs se compró cada USDT (tasa_compra)
+//   y cuestan USDT × tasa_compra ÷ tasa BCV. Sin tasa_compra (los pagó un cliente, o gastos viejos) = $ 1:1.
+//   Otros ingresos, pagos de pedidos y Costo por frasco siguen 1:1.
 
 const { asegurarPorCobrar } = require('./porCobrar');
 const { RECOMPRA_CTES, ESTADOS_COMPLETADOS } = require('./clientesFrecuentes');
@@ -119,10 +122,20 @@ async function tasaActiva(sql) {
   const rows = await sql`SELECT monto FROM tasas_cambio WHERE activo = TRUE ORDER BY id DESC LIMIT 1`;
   return rows.length ? num(rows[0].monto) : 0;
 }
-/** Pasa un monto a $: Bs con la tasa, USDT 1:1. */
-function aDolares(monto, moneda, tasa) {
+/** Pasa un monto a $: Bs con la tasa BCV; USDT con lo que costaron en Bs (tasaCompra) o, sin ella, 1:1. */
+function aDolares(monto, moneda, tasa, tasaCompra = null) {
+  if (moneda === 'USDT' && num(tasaCompra) > 0 && num(tasa) > 0) return dinero((num(monto) * num(tasaCompra)) / num(tasa));
   if (moneda === 'BS') return tasa > 0 ? dinero(num(monto) / tasa) : 0;
   return dinero(monto);
+}
+
+/** Última tasa a la que se compraron USDT (Bs por USDT), para proponerla en el formulario. */
+async function ultimaTasaUsdt(sql) {
+  const rows = await sql`SELECT tasa_compra FROM (
+      SELECT tasa_compra, creado_en FROM contab_gastos WHERE tasa_compra > 0 AND borrado_en IS NULL
+      UNION ALL SELECT tasa_compra, creado_en FROM contab_sueldos WHERE tasa_compra > 0
+    ) t ORDER BY creado_en DESC LIMIT 1`;
+  return rows.length ? num(rows[0].tasa_compra) : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -174,6 +187,8 @@ function asegurarContabilidad(sql) {
       // Va después de crear la tabla: en una base nueva (producción) la tabla aún no existe.
       await sql`ALTER TABLE contab_gastos ADD COLUMN IF NOT EXISTS borrado_en TIMESTAMPTZ`;
       await sql`ALTER TABLE contab_gastos ADD COLUMN IF NOT EXISTS borrado_por INTEGER`;
+      // Bs que costó cada USDT (solo moneda USDT); con ella, "tasa" es la BCV usada
+      await sql`ALTER TABLE contab_gastos ADD COLUMN IF NOT EXISTS tasa_compra NUMERIC(14,4)`;
       await sql`CREATE UNIQUE INDEX IF NOT EXISTS contab_gastos_mes_mensual_uq
         ON contab_gastos (mes, mensual_id) WHERE mensual_id IS NOT NULL`;
       await sql`CREATE INDEX IF NOT EXISTS contab_gastos_mes_idx ON contab_gastos (mes, clase)`;
@@ -202,6 +217,9 @@ function asegurarContabilidad(sql) {
         creado_en TIMESTAMPTZ DEFAULT NOW(),
         UNIQUE (empleado_id, semana_inicio)
       )`;
+      // Sueldo pagado en USDT: cuántos USDT y a cuántos Bs se compraron
+      await sql`ALTER TABLE contab_sueldos ADD COLUMN IF NOT EXISTS monto_usdt NUMERIC(14,2)`;
+      await sql`ALTER TABLE contab_sueldos ADD COLUMN IF NOT EXISTS tasa_compra NUMERIC(14,4)`;
       await sql`CREATE TABLE IF NOT EXISTS contab_ingresos (
         id SERIAL PRIMARY KEY,
         mes TEXT NOT NULL,
@@ -380,7 +398,7 @@ async function comisionesPagadasDelMes(sql, mes) {
 // Listas del mes
 // ---------------------------------------------------------------------------
 const COLUMNAS_GASTO = `g.id, g.mes, TO_CHAR(g.fecha, 'YYYY-MM-DD') AS fecha, g.clase, g.categoria, g.mensual_id,
-  g.descripcion, g.estado, g.monto, g.moneda, g.tasa, g.monto_usd, g.cuenta, g.guia, g.foto_key, g.nota,
+  g.descripcion, g.estado, g.monto, g.moneda, g.tasa, g.tasa_compra, g.monto_usd, g.cuenta, g.guia, g.foto_key, g.nota,
   g.creado_por, u.nombre AS creado_por_nombre, g.creado_en, g.actualizado_en,
   TO_CHAR(g.creado_en AT TIME ZONE '${ZONA}', 'YYYY-MM-DD') AS creado_dia`;
 
@@ -389,6 +407,7 @@ function limpiarGasto(r) {
     ...r,
     monto: num(r.monto),
     tasa: r.tasa == null ? null : num(r.tasa),
+    tasa_compra: r.tasa_compra == null ? null : num(r.tasa_compra),
     monto_usd: num(r.monto_usd),
   };
 }
@@ -432,7 +451,7 @@ async function sueldosDelMes(sql, mes) {
   const empleados = await sql`SELECT id, nombre, sueldo_semanal, cuenta, activo, TO_CHAR(desde, 'YYYY-MM-DD') AS desde
     FROM contab_empleados ORDER BY nombre`;
   const pagados = await sql`SELECT s.id, s.empleado_id, TO_CHAR(s.semana_inicio, 'YYYY-MM-DD') AS semana_inicio, s.mes,
-      s.monto_usd, s.tasa, s.monto_bs, s.cuenta, TO_CHAR(s.fecha_pago, 'YYYY-MM-DD') AS fecha_pago, s.foto_key, s.nota
+      s.monto_usd, s.tasa, s.monto_bs, s.monto_usdt, s.tasa_compra, s.cuenta, TO_CHAR(s.fecha_pago, 'YYYY-MM-DD') AS fecha_pago, s.foto_key, s.nota
     FROM contab_sueldos s WHERE s.mes = ${mes}`;
   const porClave = new Map(pagados.map((p) => [`${p.empleado_id}|${p.semana_inicio}`, p]));
   // Semanas de este mes que se pagaron como de otro mes (cambio manual): no salen como pendientes aquí
@@ -448,7 +467,9 @@ async function sueldosDelMes(sql, mes) {
         porClave.delete(clave);
         filas.push({ empleado_id: e.id, empleado: e.nombre, semana_inicio: lunes, semana_fin: sumarDias(lunes, 6),
           estado: 'pagado', ...pago, monto_usd: num(pago.monto_usd), tasa: pago.tasa == null ? null : num(pago.tasa),
-          monto_bs: pago.monto_bs == null ? null : num(pago.monto_bs) });
+          monto_bs: pago.monto_bs == null ? null : num(pago.monto_bs),
+          monto_usdt: pago.monto_usdt == null ? null : num(pago.monto_usdt),
+          tasa_compra: pago.tasa_compra == null ? null : num(pago.tasa_compra) });
         continue;
       }
       if (movidas.has(clave)) continue;
@@ -463,7 +484,8 @@ async function sueldosDelMes(sql, mes) {
     const e = empleados.find((x) => x.id === p.empleado_id);
     filas.push({ empleado_id: p.empleado_id, empleado: e ? e.nombre : 'Empleado', semana_inicio: p.semana_inicio,
       semana_fin: sumarDias(p.semana_inicio, 6), estado: 'pagado', ...p, monto_usd: num(p.monto_usd),
-      tasa: p.tasa == null ? null : num(p.tasa), monto_bs: p.monto_bs == null ? null : num(p.monto_bs) });
+      tasa: p.tasa == null ? null : num(p.tasa), monto_bs: p.monto_bs == null ? null : num(p.monto_bs),
+      monto_usdt: p.monto_usdt == null ? null : num(p.monto_usdt), tasa_compra: p.tasa_compra == null ? null : num(p.tasa_compra) });
   }
   filas.sort((a, b) => (a.semana_inicio < b.semana_inicio ? -1 : a.semana_inicio > b.semana_inicio ? 1 : a.empleado.localeCompare(b.empleado)));
   return {
@@ -510,9 +532,10 @@ async function resumenMes(sql, mes) {
     borradosDelMes(sql, mes),
     recargosDelPeriodo(sql, limitesMes(mes).inicio, limitesMes(mes).fin),
   ]);
-  const [anterior, banco] = await Promise.all([
+  const [anterior, banco, tasaUsdt] = await Promise.all([
     sql`SELECT resumen FROM contab_meses WHERE mes = ${mesAnterior(mes)} AND cerrado = TRUE`,
     comisionBanco(sql, cfg, limitesMes(mes).inicio, limitesMes(mes).fin),
+    ultimaTasaUsdt(sql),
   ]);
 
   const mensuales = gastos.filter((g) => g.clase === 'mensual');
@@ -572,6 +595,7 @@ async function resumenMes(sql, mes) {
   return {
     mes,
     tasa,
+    tasa_usdt: tasaUsdt,
     hoy: hoy(),
     cerrado: !!(cierre && cierre.cerrado),
     cerrado_en: cierre?.cerrado_en || null,
@@ -645,14 +669,16 @@ async function resumenMes(sql, mes) {
 /** Lo que ve la tienda: solo el día a día y la mercancía del mes. */
 async function resumenTienda(sql, mes) {
   await asegurarContabilidad(sql);
-  const [gastos, cerrado, tasa] = await Promise.all([
+  const [gastos, cerrado, tasa, tasaUsdt] = await Promise.all([
     gastosDelMes(sql, mes, ['dia', 'compra']),
     mesCerrado(sql, mes),
     tasaActiva(sql),
+    ultimaTasaUsdt(sql),
   ]);
   return {
     mes,
     tasa,
+    tasa_usdt: tasaUsdt,
     hoy: hoy(),
     cerrado,
     cuentas: CUENTAS,

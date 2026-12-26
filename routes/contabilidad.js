@@ -76,6 +76,25 @@ async function tasaPara(req, moneda) {
   if (!(tasa > 0)) throw falla(400, 'No hay tasa activa para pasar los Bs a $');
   return tasa;
 }
+/**
+ * Tasas de un pago en USDT: { tasaCompra: Bs que costó cada USDT, tasa: BCV }.
+ * tasa_compra null = no se compraron (1 USDT = $1). Sin el campo, se queda lo que tenía el registro (previo).
+ */
+async function tasasUsdt(req, previo = {}) {
+  const b = req.body || {};
+  if (b.tasa_compra === undefined) return { tasa: previo.tasa ?? null, tasaCompra: previo.tasa_compra ?? null };
+  if (b.tasa_compra === null || b.tasa_compra === '') return { tasa: null, tasaCompra: null };
+  const tasaCompra = num(b.tasa_compra);
+  if (!Number.isFinite(tasaCompra) || tasaCompra <= 0) throw falla(400, 'Escribe a cuántos Bs compraste cada USDT');
+  const propia = req.contab.ver ? num(b.tasa) : NaN;
+  const tasa = Number.isFinite(propia) && propia > 0 ? propia : (Number(previo.tasa) || await c.tasaActiva(sql));
+  if (!(tasa > 0)) throw falla(400, 'No hay tasa BCV activa para pasar los USDT a $');
+  // Un cero de más o de menos: ningún precio real del USDT está tan lejos de la BCV
+  if (tasaCompra < tasa * 0.5 || tasaCompra > tasa * 3) {
+    throw falla(400, `Revisa la tasa de compra: ${tasaCompra} Bs por USDT está muy lejos de la BCV (${tasa})`);
+  }
+  return { tasa, tasaCompra };
+}
 
 // Agrega la URL de la foto a cada fila que tenga foto_key (firmada: la carpeta contabilidad/ es privada)
 async function conFotos(lista) {
@@ -152,11 +171,11 @@ router.post('/gastos', manejar(async (req, res) => {
   if (clase !== 'dia' && !descripcion) throw falla(400, 'Escribe qué se compró o pagó');
   const moneda = monedaValida(b.moneda);
   const monto = montoValido(b.monto);
-  const tasa = await tasaPara(req, moneda);
+  const { tasa, tasaCompra } = moneda === 'USDT' ? await tasasUsdt(req) : { tasa: await tasaPara(req, moneda), tasaCompra: null };
   const rows = await sql`INSERT INTO contab_gastos
-    (mes, fecha, clase, categoria, descripcion, estado, monto, moneda, tasa, monto_usd, cuenta, guia, foto_key, nota, creado_por, actualizado_por)
-    VALUES (${mes}, ${fecha}, ${clase}, ${categoria}, ${descripcion}, 'pagado', ${monto}, ${moneda}, ${tasa},
-      ${c.aDolares(monto, moneda, tasa)}, ${cuentaValida(b.cuenta)}, ${texto(b.guia, 60)}, ${texto(b.foto_key, 400)},
+    (mes, fecha, clase, categoria, descripcion, estado, monto, moneda, tasa, tasa_compra, monto_usd, cuenta, guia, foto_key, nota, creado_por, actualizado_por)
+    VALUES (${mes}, ${fecha}, ${clase}, ${categoria}, ${descripcion}, 'pagado', ${monto}, ${moneda}, ${tasa}, ${tasaCompra},
+      ${c.aDolares(monto, moneda, tasa, tasaCompra)}, ${cuentaValida(b.cuenta)}, ${texto(b.guia, 60)}, ${texto(b.foto_key, 400)},
       ${texto(b.nota, 500)}, ${req.contab.usuarioId}, ${req.contab.usuarioId})
     RETURNING id`;
   res.status(201).json(await leerGasto(rows[0].id));
@@ -178,7 +197,9 @@ router.put('/gastos/:id', manejar(async (req, res) => {
   const b = req.body || {};
   const moneda = b.moneda !== undefined ? monedaValida(b.moneda) : g.moneda;
   const monto = b.monto !== undefined ? montoValido(b.monto) : g.monto;
-  const tasa = moneda === 'BS' ? (b.monto !== undefined || b.moneda !== undefined || b.tasa !== undefined || b.estado === 'pagado'
+  const usdt = moneda === 'USDT' ? await tasasUsdt(req, g.moneda === 'USDT' ? g : {}) : null;
+  const tasaCompra = usdt ? usdt.tasaCompra : null;
+  const tasa = usdt ? usdt.tasa : moneda === 'BS' ? (b.monto !== undefined || b.moneda !== undefined || b.tasa !== undefined || b.estado === 'pagado'
     ? await tasaPara(req, moneda) : g.tasa) : null;
   // La fecha se cambia dentro del mismo mes (la tienda, además, solo hasta DIAS_ATRAS_TIENDA días atrás).
   // Solo el Admin cambia el estado de los mensuales.
@@ -200,7 +221,8 @@ router.put('/gastos/:id', manejar(async (req, res) => {
   const pick = (campo, max) => (b[campo] !== undefined ? texto(b[campo], max) : g[campo]);
   await sql`UPDATE contab_gastos SET
       fecha = ${fecha}, estado = ${estado}, categoria = ${categoria}, descripcion = ${pick('descripcion')},
-      monto = ${monto}, moneda = ${moneda}, tasa = ${tasa}, monto_usd = ${c.aDolares(monto, moneda, tasa)},
+      monto = ${monto}, moneda = ${moneda}, tasa = ${tasa}, tasa_compra = ${tasaCompra},
+      monto_usd = ${c.aDolares(monto, moneda, tasa, tasaCompra)},
       cuenta = ${b.cuenta !== undefined ? cuentaValida(b.cuenta) : g.cuenta}, guia = ${pick('guia', 60)},
       foto_key = ${pick('foto_key', 400)}, nota = ${pick('nota', 500)},
       actualizado_por = ${req.contab.usuarioId}, actualizado_en = NOW()
@@ -358,17 +380,23 @@ router.post('/sueldos', manejar(async (req, res) => {
   await abierto(mes);
   const anterior = await sql`SELECT mes FROM contab_sueldos WHERE empleado_id = ${empleadoId} AND semana_inicio = ${lunes}`;
   if (anterior.length && anterior[0].mes !== mes) await abierto(anterior[0].mes);
-  const montoUsd = b.monto_usd !== undefined ? montoValido(b.monto_usd) : Number(emp[0].sueldo_semanal);
+  // En USDT llega monto_usdt (y a cuántos Bs se compraron); en $ o Bs, monto_usd
+  const montoUsdt = b.monto_usdt !== undefined && b.monto_usdt !== null ? montoValido(b.monto_usdt) : null;
+  const usdt = montoUsdt ? await tasasUsdt(req) : null;
+  const montoUsd = usdt ? c.aDolares(montoUsdt, 'USDT', usdt.tasa, usdt.tasaCompra) : b.monto_usd !== undefined ? montoValido(b.monto_usd) : Number(emp[0].sueldo_semanal);
   const cuenta = b.cuenta !== undefined ? cuentaValida(b.cuenta) : emp[0].cuenta;
   const enBs = c.CUENTAS.find((x) => x.id === cuenta)?.moneda === 'BS';
-  const tasa = enBs ? await tasaPara(req, 'BS') : null;
+  if (usdt && enBs) throw falla(400, 'Elige la cuenta de USDT de donde salió');
+  const tasa = usdt ? usdt.tasa : enBs ? await tasaPara(req, 'BS') : null;
   const fechaPago = c.esFecha(b.fecha_pago) ? b.fecha_pago : c.hoy();
   const rows = await sql`INSERT INTO contab_sueldos
-      (empleado_id, semana_inicio, mes, monto_usd, tasa, monto_bs, cuenta, fecha_pago, foto_key, nota, creado_por)
-    VALUES (${empleadoId}, ${lunes}, ${mes}, ${montoUsd}, ${tasa}, ${tasa ? Math.round(montoUsd * tasa * 100) / 100 : null},
+      (empleado_id, semana_inicio, mes, monto_usd, tasa, monto_bs, monto_usdt, tasa_compra, cuenta, fecha_pago, foto_key, nota, creado_por)
+    VALUES (${empleadoId}, ${lunes}, ${mes}, ${montoUsd}, ${tasa}, ${enBs ? Math.round(montoUsd * tasa * 100) / 100 : null},
+      ${montoUsdt}, ${usdt ? usdt.tasaCompra : null},
       ${cuenta}, ${fechaPago}, ${texto(b.foto_key, 400)}, ${texto(b.nota, 500)}, ${req.contab.usuarioId})
     ON CONFLICT (empleado_id, semana_inicio) DO UPDATE SET
       mes = EXCLUDED.mes, monto_usd = EXCLUDED.monto_usd, tasa = EXCLUDED.tasa, monto_bs = EXCLUDED.monto_bs,
+      monto_usdt = EXCLUDED.monto_usdt, tasa_compra = EXCLUDED.tasa_compra,
       cuenta = EXCLUDED.cuenta, fecha_pago = EXCLUDED.fecha_pago, foto_key = EXCLUDED.foto_key, nota = EXCLUDED.nota
     RETURNING id`;
   res.status(201).json({ id: rows[0].id, mes });
