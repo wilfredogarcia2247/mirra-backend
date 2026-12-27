@@ -10,8 +10,8 @@
 // Sale de los recargos del pedido (no de Contabilidad), con la misma regla que Contabilidad (esRecargoDelivery
 // o la corrección del Admin en contab_recargos).
 //
-// Además: los deliverys del día se pueden anotar en Contabilidad con un botón (gasto del día a día
-// "Delivery a clientes", que no resta). La tabla contab_delivery_anotado recuerda qué recargo ya se anotó.
+// La tabla contab_delivery_anotado es del botón que hubo entre el 18 y el 27-12-2026 (un gasto por todos los deliverys
+// cobrados). Ahora se anota lo pagado por cada uno: services/cierreDia.js.
 const { esRecargoDelivery } = require('./recargosPedido');
 const { ESTADOS_COMPLETADOS } = require('./clientesFrecuentes');
 const { monedaDe } = require('./pagosLista');
@@ -313,30 +313,14 @@ async function cuadreDelDia(sql, fecha) {
   };
 }
 
-/**
- * Anota en Contabilidad los deliverys de ese día que faltan: un solo gasto del día a día "Delivery a clientes"
- * (no resta) por la suma, en Bs. Devuelve el id del gasto. La ruta revisa permisos, fecha y mes abierto.
- */
-async function anotarDeliverys(sql, fecha, usuarioId) {
-  const cuadre = await cuadreDelDia(sql, fecha);
-  const pendientes = cuadre.deliverys.lista.filter((d) => !d.anotado);
-  if (!pendientes.length) throw Object.assign(new Error('No hay deliverys por anotar ese día'), { status: 409 });
-  const usd = dinero(pendientes.reduce((s, d) => s + d.usd, 0));
-  const bs = dinero(pendientes.reduce((s, d) => s + d.bs, 0));
-  const tasa = usd > 0 ? Math.round((bs / usd) * 10000) / 10000 : null;
-  const pedidos = Array.from(new Set(pendientes.map((d) => d.pedido_id)));
-  const descripcion = `Delivery de ${pedidos.length} pedido${pedidos.length === 1 ? '' : 's'}: ${pedidos.map((x) => `#${x}`).join(', ')}`.slice(0, 300);
-  const filas = await sql`INSERT INTO contab_gastos
-    (mes, fecha, clase, categoria, descripcion, estado, monto, moneda, tasa, monto_usd, cuenta, nota, creado_por, actualizado_por)
-    VALUES (${fecha.slice(0, 7)}, ${fecha}, 'dia', 'delivery', ${descripcion}, 'pagado', ${bs}, 'BS', ${tasa}, ${usd},
-      'provincial', 'Anotado desde el Cierre diario', ${usuarioId}, ${usuarioId})
-    RETURNING id`;
-  const gastoId = filas[0].id;
-  for (const d of pendientes) {
-    await sql`INSERT INTO contab_delivery_anotado (ajuste_id, gasto_id) VALUES (${d.ajuste_id}, ${gastoId})
-      ON CONFLICT (ajuste_id) DO UPDATE SET gasto_id = EXCLUDED.gasto_id, creado_en = NOW()`;
-  }
-  return { gasto_id: gastoId, cantidad: pendientes.length, usd, bs };
+/** Tasa del día: la más usada en los pagos en Bs de esa fecha (null si no hubo). */
+async function tasaDelDia(sql, fecha) {
+  const rows = await sql.query(`
+    SELECT p.tasa, COUNT(*) AS n FROM pagos p JOIN bancos b ON b.id = p.banco_id
+    WHERE (p.fecha AT TIME ZONE 'UTC' AT TIME ZONE '${ZONA}')::date = $1::date AND COALESCE(p.monto, 0) > 0 AND p.tasa > 1
+      AND UPPER(COALESCE(b.moneda, '')) IN ('BS', 'VES', 'VEF')
+    GROUP BY 1 ORDER BY 2 DESC, 1 DESC LIMIT 1`, [fecha]);
+  return num(rows[0]?.tasa) || null;
 }
 
-module.exports = { cuadreDelDia, anotarDeliverys, asegurarDeliveryAnotado, nombreMedio };
+module.exports = { cuadreDelDia, tasaDelDia, asegurarDeliveryAnotado, nombreMedio };
