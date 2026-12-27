@@ -714,4 +714,5 @@ module.exports = {
   resumenTienda,
   COLUMNAS_GASTO,
   limpiarGasto,
+  ultimaTasaUsdt,
 };

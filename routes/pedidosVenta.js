@@ -8,6 +8,7 @@ const { resolveClienteFromBody } = require('./clientes');
 const { snapshotPaidOrderCommission } = require('../services/influencerCommissionSnapshots');
 const { buildDailySalesClose } = require('../services/dailySalesClose');
 const { cuadreDelDia } = require('../services/cuadreDiario');
+const { cierreDelDia, cerrarDia } = require('../services/cierreDia');
 const { subirYComparar, compararGuardado } = require('../services/cuadreBancamiga');
 const { asegurarPorCobrar } = require('../services/porCobrar');
 const { asegurarRegalia, avisoSinCobro, avisoConPagos, avisoCambioPerfumes, gruposCobroPendientes } = require('../services/cobroPrimero');
@@ -28,7 +29,7 @@ const { asegurarColumnaSet } = require('../services/setEtiqueta');
 const { historialClienteDePedido, rankingClientes, estadisticasRecompra, clientesPorGrupo, GRUPOS, INACTIVIDADES, ESTADOS_COMPLETADOS } = require('../services/clientesFrecuentes');
 const { datosPeriodo, evolucionMensual } = require('../services/reporteComparativo');
 const { rankingFragancias } = require('../services/rankingFragancias');
-const { requierePermiso } = require('../services/permisos');
+const { requierePermiso, tienePermiso } = require('../services/permisos');
 const { PERMISOS_REPORTES_RESUMEN, datosParaReporte } = require('../services/reportesResumen');
 const { nombreProducto, mensajeFaltaMateriaPrima } = require('../services/mensajesProduccion');
 const {
@@ -986,14 +987,15 @@ router.get('/paginated', async (req, res) => {
   }
 });
 
-router.get('/cierre-diario', requierePermiso('rep_cierre_diario'), async (req, res) => {
-  const fecha = typeof req.query.fecha === 'string' ? req.query.fecha.trim() : '';
+// Arma el cierre completo de un día (lo usan ver el cierre y "Cerrar el día")
+function fechaDeCierre(valor) {
+  const fecha = typeof valor === 'string' ? valor.trim() : '';
   const parsedDate = /^\d{4}-\d{2}-\d{2}$/.test(fecha) ? new Date(`${fecha}T00:00:00.000Z`) : null;
-  if (!parsedDate || Number.isNaN(parsedDate.getTime()) || parsedDate.toISOString().slice(0, 10) !== fecha) {
-    return res.status(400).json({ error: 'Fecha inválida; use el formato AAAA-MM-DD' });
-  }
+  if (!parsedDate || Number.isNaN(parsedDate.getTime()) || parsedDate.toISOString().slice(0, 10) !== fecha) return null;
+  return fecha;
+}
 
-  try {
+async function armarCierre(fecha, user) {
     await ensureFechaCompletadoColumn();
     await asegurarEsquemaDescuentoMayor();
     await asegurarPorCobrar(sql);
@@ -1050,10 +1052,36 @@ router.get('/cierre-diario', requierePermiso('rep_cierre_diario'), async (req, r
       console.error('Error armando el mensaje del cierre:', errMensaje && errMensaje.message ? errMensaje.message : errMensaje);
       close.mensaje = null;
     }
-    return res.json(close);
+    // La cuenta simple de la pantalla (services/cierreDia.js)
+    const ver = await tienePermiso(user, 'contabilidad');
+    const registrar = ver || await tienePermiso(user, 'gastos_registrar');
+    close.dia = await cierreDelDia(sql, fecha, close, { id: Number(user?.id) || null, ver, registrar });
+    return close;
+}
+
+router.get('/cierre-diario', requierePermiso('rep_cierre_diario'), async (req, res) => {
+  const fecha = fechaDeCierre(req.query.fecha);
+  if (!fecha) return res.status(400).json({ error: 'Fecha inválida; use el formato AAAA-MM-DD' });
+  try {
+    return res.json(await armarCierre(fecha, req.user));
   } catch (err) {
     console.error('Error generando cierre diario:', err && err.message ? err.message : err);
     return res.status(500).json({ error: 'Error generando el cierre diario' });
+  }
+});
+
+// Cerrar el día: guarda la foto del cierre (no bloquea nada; si después cambia algo, la pantalla avisa)
+router.post('/cierre-diario/cerrar', requierePermiso('rep_cierre_diario'), async (req, res) => {
+  const fecha = fechaDeCierre(req.body?.fecha);
+  if (!fecha) return res.status(400).json({ error: 'Fecha inválida; use el formato AAAA-MM-DD' });
+  try {
+    const { dia } = await armarCierre(fecha, req.user);
+    await cerrarDia(sql, { fecha, dia, huella: req.body?.huella, disponible: req.body?.disponible, usuarioId: Number(req.user?.id) || null });
+    return res.status(201).json({ ok: true });
+  } catch (err) {
+    if (err && err.status) return res.status(err.status).json({ error: err.message });
+    console.error('Error cerrando el día:', err && err.message ? err.message : err);
+    return res.status(500).json({ error: 'No se pudo cerrar el día' });
   }
 });
 
